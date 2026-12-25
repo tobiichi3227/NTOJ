@@ -12,6 +12,7 @@ from services.contest_session import (
     ContestSessionType,
 )
 from services.user import Account
+from utils.timezone import as_utc
 
 
 class RegMode(enum.IntEnum):
@@ -229,9 +230,9 @@ class ContestService:
                 contest.reg_mode = RegMode(contest.reg_mode)
                 contest.contest_mode = ContestMode(contest.contest_mode)
                 contest.contest_time_mode = ContestTimeMode(contest.contest_time_mode)
-                contest.contest_start = contest.contest_start
-                contest.contest_end = contest.contest_end
-                contest.reg_end = contest.reg_end
+                contest.contest_start = as_utc(contest.contest_start)
+                contest.contest_end = as_utc(contest.contest_end)
+                contest.reg_end = as_utc(contest.reg_end)
 
                 result = await con.fetch('SELECT pro_id, score_type, challenge_style FROM contest_problem_joints WHERE contest_id = $1 ORDER BY "order";', contest_id)
                 for pro_id, score_type, challenge_style in result:
@@ -255,8 +256,8 @@ class ContestService:
                     contest.user_list[acct_id] = {
                         "status": UserStatus(int(status)),
                         "session_id": session_id,
-                        "session_start": session_start,
-                        "session_end": session_end,
+                        "session_start": as_utc(session_start) if session_start is not None else None,
+                        "session_end": as_utc(session_end) if session_end is not None else None,
                     }
 
             if contest.configured_session().is_running():

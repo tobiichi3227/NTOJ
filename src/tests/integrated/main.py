@@ -26,6 +26,7 @@ from .contest import ContestTest, ContestProblemPermissionTest, FlexibleContestT
 from .proclass import ProClassTest
 from .ques import QuesTest
 from .submit import SubmitTest
+from .timezone import CustomTimezoneTest
 
 
 class IntegratedTest(AsyncTest):
@@ -208,6 +209,7 @@ class IntegratedTest(AsyncTest):
             ContestProblemPermissionTest().main,
             FlexibleContestTimeTest().main,
             CommunicationTest().main,
+            CustomTimezoneTest().main,
         ]
         for f in s:
             r = await f()

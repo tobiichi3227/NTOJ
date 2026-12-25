@@ -22,6 +22,7 @@ from services.contests import (
     UserStatus,
 )
 from services.user import UserService
+from utils.timezone import as_utc, browser_timezone, parse_datetime
 
 
 @dataclass(slots=True)
@@ -45,7 +46,7 @@ class ContestScoreboardCallback:
         self._reveal_service_factory = reveal_service_factory or (
             lambda: ContestScoreboardRevealService(ContestService.inst.db)
         )
-        self._now = now or (lambda: datetime.datetime.now(datetime.UTC))
+        self._now = (lambda: as_utc(now())) if now else (lambda: datetime.datetime.now(datetime.UTC))
 
     async def register(self, conn):
         await self.unregister(conn)
@@ -163,8 +164,8 @@ class ContestScoreboardCallback:
             return
 
         state.viewer_relative = True
-        state.session_start = options["session_start"]
-        state.session_end = options["session_end"]
+        state.session_start = as_utc(options["session_start"])
+        state.session_end = as_utc(options["session_end"])
         await self._schedule_next(conn, state)
 
     async def message(self, conn, data):
@@ -237,7 +238,7 @@ UnifiedWebSocketHandler.register_channel_callback("contestnewchalsub", _contest_
 class _JsonDatetimeEncoder(json.JSONEncoder):
     def default(self, o):
         if isinstance(o, datetime.datetime):
-            return o.isoformat()
+            return as_utc(o).isoformat()
 
         elif isinstance(o, datetime.timedelta):
             total_seconds = int(o.total_seconds())
@@ -255,7 +256,7 @@ class _JsonDatetimeEncoder(json.JSONEncoder):
 class ContestScoreboardHandler(RequestHandler):
     def _encoder(self, obj):
         if isinstance(obj, datetime.datetime):
-            return obj.timestamp()
+            return as_utc(obj).timestamp()
 
         elif isinstance(obj, Decimal):
             return str(obj)
@@ -264,7 +265,10 @@ class ContestScoreboardHandler(RequestHandler):
 
     @reqenv
     async def get(self):
-        await self.render('contests/scoreboard', f"{self.contest.name} - Scoreboard", contest=self.contest)
+        await self.render(
+            'contests/scoreboard', f"{self.contest.name} - Scoreboard", contest=self.contest,
+            scoreboard_timezone=browser_timezone(self.display_timezone),
+        )
 
     @reqenv
     async def post(self):
@@ -273,10 +277,10 @@ class ContestScoreboardHandler(RequestHandler):
 
         has_end_time = True
         try:
-            end_time = datetime.datetime.fromisoformat(self.get_argument('display_time'))
+            end_time = parse_datetime(self.get_argument('display_time'))
         except (tornado.web.MissingArgumentError, ValueError):
             has_end_time = False
-            end_time = self.contest.contest_end
+            end_time = as_utc(self.contest.contest_end)
 
         freeze_applied = False
         if (
@@ -305,8 +309,6 @@ class ContestScoreboardHandler(RequestHandler):
             and not self.contest_access.is_admin
             and not is_ended
         ):
-            if end_time.tzinfo is None:
-                end_time = end_time.replace(tzinfo=datetime.UTC)
             end_time = min(end_time, self.contest_access.resolved_at)
             visible_time = min(end_time, self.contest_session.end_time)
             visible_elapsed = max(
@@ -392,7 +394,7 @@ class ContestScoreboardHandler(RequestHandler):
                 scores[pro_id] = {
                     'pro_id': pro_id,
                     'chal_id': p['chal_id'],
-                    'timestamp': (p['timestamp'] - score_start_time),
+                    'timestamp': as_utc(p['timestamp']) - as_utc(score_start_time),
                     'score': p['score'],
                     'fail_cnt': p['fail_cnt']
                 }

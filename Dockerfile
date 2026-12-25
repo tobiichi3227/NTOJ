@@ -10,7 +10,7 @@ ENV PATH="/root/.local/bin:$PATH"
 COPY pyproject.toml .
 RUN apt update -y \
     && apt upgrade -y \
-    && apt install git curl dos2unix xz-utils gcc postgresql-client libpq-dev libc-dev --no-install-suggests --no-install-recommends -y \
+    && DEBIAN_FRONTEND=noninteractive apt install git curl dos2unix xz-utils gcc postgresql-client libpq-dev libc-dev tzdata --no-install-suggests --no-install-recommends -y \
     && curl -sSL https://install.python-poetry.org | python3 - \
     && poetry install && poetry add coverage requests dowhen \
     && apt autoremove --purge -y gcc libpq-dev curl \
@@ -27,8 +27,8 @@ ENV DB_CONTAINER_NAME=db
 RUN UNLOCK_PASSWORD_PROCESSED=$(echo "UNLOCK_PASSWORD" | poetry run python3 scripts/get_unlock_pwd.py) \
 COOKIE_SEC=$(python3 -c "import sys; print(open('/dev/urandom','rb').read(32).hex())") \
 && mv /ntoj/static /ntoj/static-tmp \
-&& echo -e "import datetime\n\
-TIMEZONE   = datetime.timezone(datetime.timedelta(hours=+8))\n\
+&& echo -e "from zoneinfo import ZoneInfo\n\
+TIMEZONE   = ZoneInfo('Asia/Taipei')\n\
 PORT       = 5500\n\
 REDIS_DB   = 1\n\
 REDIS_HOST = 'cache'\n\
@@ -77,7 +77,7 @@ RUN apk add --no-cache git \
     && git branch --show-current >> /root/version.txt
 
 FROM python:3.14-alpine AS release
-RUN apk add --no-cache postgresql17-client dos2unix tar xz
+RUN apk add --no-cache postgresql17-client dos2unix tar xz tzdata
 COPY --from=builder /root/.local /root/.local
 COPY --from=builder /root/version.txt /ntoj/version.txt
 
@@ -89,7 +89,7 @@ WORKDIR /ntoj
 
 ARG DB_PASSWORD
 ARG UNLOCK_PASSWORD
-ARG TIMEDELTA
+ARG TIMEZONE=Asia/Taipei
 ARG SITE_TITLE
 ARG ADMIN_NAME
 ARG ADMIN_MAIL
@@ -99,12 +99,13 @@ ENV DB_CONTAINER_NAME=release-db
 
 RUN UNLOCK_PASSWORD_PROCESSED=$(echo "${UNLOCK_PASSWORD}" | python3 scripts/get_unlock_pwd.py) \
 && COOKIE_SEC=$(python3 -c "import sys; print(open('/dev/urandom','rb').read(32).hex())") \
+&& TIMEZONE_LITERAL=$(python3 -c 'import sys; from zoneinfo import ZoneInfo; print(repr(ZoneInfo(sys.argv[1]).key))' "${TIMEZONE}") \
 && rm -rf tests \
 && rm runintegratedtest.sh runintegratedtest.py \
 && rm rununittest.sh rununittest.py upgrade.py \
 && mv /ntoj/static /ntoj/static-tmp \
-&& echo -e "import datetime\n\
-TIMEZONE   = datetime.timezone(datetime.timedelta(hours=${TIMEDELTA}))\n\
+&& echo -e "from zoneinfo import ZoneInfo\n\
+TIMEZONE   = ZoneInfo(${TIMEZONE_LITERAL})\n\
 PORT       = 5500\n\
 REDIS_DB   = 1\n\
 REDIS_HOST = 'release-cache'\n\
