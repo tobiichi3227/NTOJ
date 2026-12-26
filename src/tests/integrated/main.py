@@ -21,7 +21,7 @@ from .pro import ProTest
 from .acct import SignTest, AcctPageTest
 from .board import BoardTest
 from .bulletin import BulletinTest
-from .chal import ChalTest, ChalListTest
+from .chal import ChalDiffTest, ChalTest, ChalListTest
 from .contest import ContestTest, ContestProblemPermissionTest, FlexibleContestTimeTest
 from .proclass import ProClassTest
 from .ques import QuesTest
@@ -208,6 +208,7 @@ class IntegratedTest(AsyncTest):
             ContestProblemPermissionTest().main,
             FlexibleContestTimeTest().main,
             CommunicationTest().main,
+            ChalDiffTest().main,
         ]
         for f in s:
             r = await f()
