@@ -2,7 +2,7 @@ import datetime
 import enum
 from dataclasses import dataclass
 
-from services.contest_session import ContestPhase, ContestSession
+from services.contest_session import ContestPhase, ContestSession, ContestSessionType
 from services.contests import Contest, ContestTimeMode, UserStatus
 from services.user import Account
 from utils.timezone import as_utc
@@ -25,6 +25,7 @@ class ContestPermission(enum.IntFlag):
     VIEW_SCOREBOARD = enum.auto()
     VIEW_QA = enum.auto()
     ASK_QUESTION = enum.auto()
+    VIEW_ANNOUNCEMENTS = enum.auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,8 +41,21 @@ class ContestAccess:
         contest: Contest,
         acct: Account,
         now: datetime.datetime | None = None,
+        *,
+        virtual_session: ContestSession | None = None,
     ) -> "ContestAccess":
         now = as_utc(now) if now is not None else datetime.datetime.now(datetime.UTC)
+        if virtual_session is not None:
+            permissions = (
+                ContestPermission.MEMBER
+                | ContestPermission.PARTICIPANT
+                | ContestPermission.VIEW_ANNOUNCEMENTS
+            )
+            if contest.configured_session().is_ended(now):
+                permissions |= ContestPermission.VIEW_SCOREBOARD
+                if virtual_session.is_running(now) and not contest.is_admin(acct):
+                    permissions |= ContestPermission.VIEW_PROBLEM_SET | ContestPermission.VIEW_PROBLEM | ContestPermission.SUBMIT
+            return cls(contest, virtual_session, permissions, now)
         session = ContestSession.for_account(contest, acct.acct_id)
         phase = session.phase(now)
 
@@ -126,6 +140,13 @@ class ContestAccess:
     @property
     def is_admin(self) -> bool:
         return self.has(ContestPermission.ADMIN)
+
+    @property
+    def hide_system_test_results(self) -> bool:
+        return not self.is_admin and self.contest.enable_system_test and (
+            self.session.session_type is ContestSessionType.VIRTUAL
+            or self.session.is_running(self.resolved_at)
+        )
 
     def visible_challenge_accounts(
         self, requested_acct_ids: list[int] | None

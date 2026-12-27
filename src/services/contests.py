@@ -13,7 +13,7 @@ from services.contest_session import (
     ContestSession,
     ContestSessionType,
 )
-from services.user import Account
+from services.user import Account, GUEST_ACCOUNT
 from utils.timezone import as_utc
 
 
@@ -54,17 +54,19 @@ class ContestConst:
     NAME_MAX = 50
 
 
-_SCORE_ACCOUNT_WINDOWS_CTE = """
+_SCORE_ACCOUNT_WINDOWS_CTE = f"""
 account_windows AS (
     SELECT
         cu.acct_id,
+        cu.acct_id::bigint AS score_id,
+        NULL::bigint AS virtual_session_id,
         CASE
-            WHEN ($8::boolean OR c.contest_time_mode = $5) AND cu.status = $6
+            WHEN c.contest_time_mode = $5 AND cu.status = $6
                 THEN cs.start_time
             ELSE c.contest_start
         END AS start_time,
         CASE
-            WHEN ($8::boolean OR c.contest_time_mode = $5) AND cu.status = $6
+            WHEN c.contest_time_mode = $5 AND cu.status = $6
                 THEN cs.end_time
             ELSE c.contest_end
         END AS end_time
@@ -74,13 +76,19 @@ account_windows AS (
       ON cs.contest_id = cu.contest_id
      AND cs.acct_id = cu.acct_id
      AND cs.session_type = $4
-    WHERE cu.contest_id = $1
+    WHERE cu.contest_id = $1 AND $4 = {ContestSessionType.OFFICIAL.value}
+      AND ($8::int IS NULL OR cu.acct_id = $8)
       AND cu.status IN ($6, $7)
       AND (
-          (NOT $8::boolean AND c.contest_time_mode != $5)
+          c.contest_time_mode != $5
           OR cu.status = $7
           OR cs.session_id IS NOT NULL
       )
+    UNION ALL
+    SELECT acct_id, session_id, session_id, start_time, end_time
+    FROM contest_sessions
+    WHERE contest_id = $1 AND session_type = $4 AND $4 = {ContestSessionType.VIRTUAL.value}
+      AND ($8::int IS NULL OR acct_id = $8)
 )
 """
 
@@ -114,6 +122,8 @@ class Contest:
     freeze_scoreboard_period: int = 0
     penalty_value: int = 20
     enable_system_test: bool = False  # Enable system test feature (pretest/final test)
+    allow_virtual: bool = False
+    revision: int = 0
 
     def is_start(self) -> bool:
         return self.configured_session().is_started()
@@ -130,6 +140,17 @@ class Contest:
 
     def is_pro(self, pro_id: int) -> bool:
         return pro_id in self.pro_list
+
+    def can_view_virtual(self, acct_id: int | None) -> bool:
+        return acct_id not in (None, GUEST_ACCOUNT.acct_id) and (
+            self.is_public_scoreboard or self.is_member(acct_id=acct_id)
+        )
+
+    def can_start_virtual(self, acct_id: int) -> bool:
+        return (
+            self.can_view_virtual(acct_id) and not self.is_admin(acct_id=acct_id)
+            and self.allow_virtual and self.is_end()
+        )
 
     def is_admin(self, acct: Account | None = None, acct_id: int | None = None) -> bool:
         if acct is not None:
@@ -175,17 +196,16 @@ class ContestService:
     async def invalidate_scoreboard_cache(
         self, contest_id: int, pro_id: int | None = None
     ) -> None:
-        """Invalidate every registered session type's scoreboard namespace."""
-        for session_type in ContestSessionType:
-            context = ContestScoreboardContext(
-                session_type=session_type,
-                use_stored_sessions=session_type is not ContestSessionType.OFFICIAL,
-            )
-            cache_name = context.cache_name(contest_id)
-            if pro_id is None:
-                await self.rs.delete(cache_name)
-            else:
-                await self.rs.hdel(cache_name, str(pro_id))
+        """Only the official scoreboard is cached; replay is viewer-relative."""
+        cache_name = self.scoreboard_cache_name(contest_id)
+        if pro_id is None:
+            await self.rs.delete(cache_name)
+        else:
+            await self.rs.hdel(cache_name, str(pro_id))
+
+    @staticmethod
+    def scoreboard_cache_name(contest_id: int) -> str:
+        return f"contest_{contest_id}_scores"
 
     async def get_contest(self, contest_id: int):
         if (b_contest := await self.rs.hget('contest', str(contest_id))) is not None:
@@ -217,7 +237,7 @@ class ContestService:
                         "submission_cd_time",
                         "freeze_scoreboard_period",
                         "penalty_value",
-                        "enable_system_test"
+                        "enable_system_test", "allow_virtual", "revision"
                         FROM "contest" WHERE "contest_id" = $1;
                     ''',
                     contest_id
@@ -368,7 +388,7 @@ class ContestService:
                   AND c.contest_duration > 0
                   AND c.contest_start <= clock.now
                   AND clock.now < c.contest_end
-                ON CONFLICT (contest_id, acct_id, session_type) DO NOTHING
+                ON CONFLICT (contest_id, acct_id, session_type) WHERE session_type = 0 DO NOTHING
                 RETURNING session_id, start_time, end_time
                 """,
                 contest.contest_id,
@@ -404,6 +424,100 @@ class ContestService:
         await self.invalidate_scoreboard_cache(contest.contest_id)
         return None, session
 
+    async def list_virtual_sessions(self, contest_id: int, acct_id: int | None) -> list[ContestSession]:
+        rows = await self.db.fetch(
+            """SELECT session_id, contest_id, acct_id, start_time, end_time
+               FROM contest_sessions WHERE contest_id = $1 AND ($2::int IS NULL OR acct_id = $2)
+                 AND session_type = $3
+               ORDER BY session_id DESC""",
+            contest_id, acct_id, ContestSessionType.VIRTUAL,
+        )
+        return [ContestSession(**row, session_type=ContestSessionType.VIRTUAL) for row in rows]
+
+    async def get_used_virtual_sessions(self, sessions: list[ContestSession]) -> set[int]:
+        if not sessions:
+            return set()
+        rows = await self.db.fetch(
+            "SELECT DISTINCT contest_session_id FROM challenge WHERE contest_session_id = ANY($1::bigint[])",
+            [session.session_id for session in sessions],
+        )
+        return {row["contest_session_id"] for row in rows}
+
+    async def get_virtual_session(self, contest_id: int, acct_id: int, session_id: int):
+        if not 0 < session_id < 2**63:
+            return None
+        row = await self.db.fetchrow(
+            """SELECT session_id, contest_id, acct_id, start_time, end_time
+               FROM contest_sessions WHERE contest_id = $1 AND acct_id = $2
+                 AND session_type = $3 AND session_id = $4""",
+            contest_id, acct_id, ContestSessionType.VIRTUAL, session_id,
+        )
+        return ContestSession(**row, session_type=ContestSessionType.VIRTUAL) if row else None
+
+    async def start_virtual_session(self, contest_id: int, acct: Account):
+        if acct.is_guest():
+            return ("Eacces", "Permission denied"), None
+        async with self.db.acquire() as con, con.transaction():
+            # Serialize starts with each other and with edits to contest settings.
+            await con.fetchval("SELECT contest_id FROM contest WHERE contest_id = $1 FOR UPDATE", contest_id)
+            contest = await con.fetchrow(
+                """SELECT c.*, statement_timestamp() AS now,
+                          cu.status AS user_status
+                   FROM contest c
+                   LEFT JOIN contest_users cu ON cu.contest_id = c.contest_id AND cu.acct_id = $2
+                   WHERE c.contest_id = $1""",
+                contest_id, acct.acct_id,
+            )
+            if (
+                not contest or not contest["allow_virtual"]
+                or contest["contest_creator"] == acct.acct_id
+                or contest["user_status"] == UserStatus.ADMIN
+                or not (contest["is_public_scoreboard"] or contest["user_status"] == UserStatus.APPROVED)
+            ):
+                return ("Eacces", "Permission denied"), None
+            now = contest["now"]
+            if now < contest["contest_end"]:
+                return ("Etime", "The official contest has not ended"), None
+            duration = (
+                datetime.timedelta(seconds=contest["contest_duration"])
+                if contest["contest_time_mode"] == ContestTimeMode.FLEXIBLE
+                else contest["contest_end"] - contest["contest_start"]
+            )
+            if duration <= datetime.timedelta():
+                return ("Etime", "Invalid contest duration"), None
+            active = await con.fetchval(
+                """SELECT session_id FROM contest_sessions
+                   WHERE contest_id = $1 AND acct_id = $2 AND session_type = $3 AND end_time > $4
+                   ORDER BY session_id DESC LIMIT 1""",
+                contest_id, acct.acct_id, ContestSessionType.VIRTUAL, now,
+            )
+            if active is not None:
+                return None, active
+            session_id = await con.fetchval(
+                """INSERT INTO contest_sessions (contest_id, acct_id, session_type, start_time, end_time)
+                   VALUES ($1, $2, $3, $4, $5) RETURNING session_id""",
+                contest_id, acct.acct_id, ContestSessionType.VIRTUAL, now, now + duration,
+            )
+        return None, session_id
+
+    async def cancel_virtual_session(self, contest_id: int, acct_id: int, session_id: int):
+        async with self.db.acquire() as con, con.transaction():
+            # Use the same row lock as challenge creation before testing for challenges.
+            exists = await con.fetchval(
+                """SELECT session_id FROM contest_sessions
+                   WHERE contest_id = $1 AND acct_id = $2 AND session_type = $3
+                     AND session_id = $4 FOR UPDATE""",
+                contest_id, acct_id, ContestSessionType.VIRTUAL, session_id,
+            )
+            if exists is None:
+                return ("Enoext", "Virtual attempt not found"), None
+            if await con.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM challenge WHERE contest_session_id = $1)", session_id,
+            ):
+                return ("Eacces", "An attempt with challenges cannot be cancelled"), None
+            await con.execute("DELETE FROM contest_sessions WHERE session_id = $1", session_id)
+        return None, None
+
     async def update_contest(
         self, acct: Account, contest: Contest, prolist_updated=False, userlist_updated=False,
         *, general_settings=False,
@@ -414,11 +528,22 @@ class ContestService:
         # update db
         async with self.db.acquire() as con:
             async with con.transaction():
-                if general_settings:
-                    previous = await con.fetchrow(
-                        "SELECT contest_mode, reg_mode FROM contest WHERE contest_id = $1 FOR UPDATE",
-                        contest.contest_id,
-                    )
+                previous = await con.fetchrow(
+                    """SELECT contest_mode, reg_mode, contest_end, is_public_scoreboard, hide_admin, revision
+                       FROM contest WHERE contest_id = $1 FOR UPDATE""",
+                    contest.contest_id,
+                )
+                if previous is None:
+                    return [("Enoext", "Contest not found")], None
+                if previous["revision"] != contest.revision:
+                    return [("Econf", "Contest settings changed. Reload and try again.")], None
+                if previous["contest_end"] != contest.contest_end and await con.fetchval(
+                    """SELECT $2::timestamptz > statement_timestamp() AND EXISTS (
+                           SELECT 1 FROM contest_sessions WHERE contest_id = $1 AND session_type = $3
+                       )""",
+                    contest.contest_id, contest.contest_end, ContestSessionType.VIRTUAL,
+                ):
+                    return [("Etime", "Cannot reopen a contest with Virtual attempts")], None
                 result = await con.fetch(
                     '''
                         UPDATE "contest"
@@ -437,7 +562,8 @@ class ContestService:
                         "submission_cd_time" = $16,
                         "freeze_scoreboard_period" = $17,
                         "penalty_value" = $18,
-                        "enable_system_test" = $19
+                        "enable_system_test" = $19,
+                        "allow_virtual" = $21, "revision" = "revision" + 1
                         WHERE "contest_id" = $20;
                     ''',
                     contest.name,
@@ -457,7 +583,8 @@ class ContestService:
                     contest.freeze_scoreboard_period,
                     contest.penalty_value,
                     contest.enable_system_test,
-                    contest.contest_id
+                    contest.contest_id,
+                    contest.allow_virtual,
                 )
 
                 if contest.contest_time_mode is ContestTimeMode.FLEXIBLE:
@@ -603,13 +730,21 @@ class ContestService:
                         contest.contest_id, list(removed_users)
                     )
 
-        if general_settings or contest.contest_time_mode is ContestTimeMode.FLEXIBLE:
-            # Reload stored sessions and membership instead of caching the request snapshot.
-            await self.rs.hdel('contest', str(contest.contest_id))
+        contest.revision += 1
+        await self.rs.hdel('contest', str(contest.contest_id))
+        if general_settings or prolist_updated or userlist_updated or contest.contest_time_mode is ContestTimeMode.FLEXIBLE:
             await self.invalidate_scoreboard_cache(contest.contest_id)
-        else:
-            b_contest = pickle.dumps(contest)
-            await self.rs.hset('contest', str(contest.contest_id), b_contest)
+
+        if (
+            general_settings or prolist_updated or userlist_updated
+            or previous["reg_mode"] != contest.reg_mode
+            or previous["is_public_scoreboard"] != contest.is_public_scoreboard
+            or previous["hide_admin"] != contest.hide_admin
+        ):
+            from services.contest_scoreboard import ContestScoreboardUpdate
+
+            update = ContestScoreboardUpdate(contest.contest_id, visibility_changed=True)
+            await self.rs.publish("contestnewchalsub", update.dumps())
 
         # log
 
@@ -748,16 +883,20 @@ class ContestService:
         context: ContestScoreboardContext,
         cacheable: bool,
     ) -> dict[int, dict]:
+        cacheable = cacheable and context.session_type is ContestSessionType.OFFICIAL and context.acct_id is None
         cache_name = context.cache_name(contest.contest_id)
+        score_type = contest.pro_list[pro_id]["score_type"]
         cached = await self.rs.hget(cache_name, str(pro_id)) if cacheable else None
-        if cached is not None:
-            scores = unpackb(cached, strict_map_key=False)
+        scores = unpackb(cached, strict_map_key=False) if cached is not None else None
+        if score_type == ProblemScoreType.ICPC and scores is not None:
+            if any('is_ac' not in score for score in scores.values()):
+                scores = None
+        if scores is not None:
             for score in scores.values():
                 if score['timestamp'] is not None:
                     score['timestamp'] = datetime.datetime.fromtimestamp(score['timestamp'], tz=datetime.UTC)
                 score['score'] = Decimal(score['score'])
         else:
-            score_type = contest.pro_list[pro_id]["score_type"]
             if score_type == ProblemScoreType.ICPC:
                 assert contest.contest_mode == ContestMode.ACM
                 scores = await self.get_icpc_scores(contest.contest_id, pro_id, end_time, context)
@@ -779,7 +918,7 @@ class ContestService:
         assert score_type == ProblemScoreType.IOI2013
         return self.get_ioi2013_scores
 
-    async def get_own_ioi_scores(self, contest, pro_ids, acct_id, end_time, context):
+    async def get_own_ioi_scores(self, contest, pro_ids, acct_id, end_time, context, *, session_id=None):
         """Batch the visible problems by scoring rule without caching viewer-specific results."""
         by_type = {}
         for pro_id in pro_ids:
@@ -791,7 +930,9 @@ class ContestService:
             results = await self._ioi_score_getter(score_type)(
                 contest.contest_id, problems, end_time, context, acct_id=acct_id,
             )
-            scores.update({pro_id: result[acct_id]["score"] for pro_id, result in results.items()})
+            score_id = acct_id if session_id is None else session_id
+            scores.update({pro_id: result[score_id]["score"] for pro_id, result in results.items()
+                           if score_id in result})
         return scores
 
     async def get_icpc_scores(
@@ -831,7 +972,7 @@ class ContestService:
         valid_challenges AS (
             SELECT
                 challenge.chal_id,
-                challenge.acct_id,
+                account_windows.score_id,
                 challenge.pro_id,
                 challenge.timestamp,
                 total_result.state,
@@ -839,6 +980,7 @@ class ContestService:
             FROM challenge
             INNER JOIN account_windows
                 ON account_windows.acct_id = challenge.acct_id
+                AND challenge.contest_session_id IS NOT DISTINCT FROM account_windows.virtual_session_id
             INNER JOIN total_result
                 ON challenge.chal_id = total_result.chal_id
             WHERE challenge.contest_id = $1
@@ -853,18 +995,18 @@ class ContestService:
         ),
         acct_challenges AS (
             SELECT
-                acct_id,
+                score_id,
                 chal_id,
                 pro_id,
                 timestamp,
                 state,
                 start_time,
-                ROW_NUMBER() OVER (PARTITION BY acct_id, pro_id ORDER BY timestamp ASC) AS challenge_order
+                ROW_NUMBER() OVER (PARTITION BY score_id, pro_id ORDER BY timestamp ASC) AS challenge_order
             FROM valid_challenges
         ),
         first_ac_challenges AS (
             SELECT
-                acct_id,
+                score_id,
                 chal_id,
                 pro_id,
                 timestamp AS first_ac_timestamp,
@@ -875,43 +1017,44 @@ class ContestService:
                 AND challenge_order = (
                     SELECT MIN(challenge_order)
                     FROM acct_challenges ac2
-                    WHERE ac2.acct_id = acct_challenges.acct_id
+                    WHERE ac2.score_id = acct_challenges.score_id
                         AND ac2.pro_id = acct_challenges.pro_id
                         AND ac2.state = $11
                 )
         ),
         acct_challenge_counts AS (
             SELECT
-                acct_id,
+                score_id,
                 pro_id,
                 COUNT(*) AS total_challenges,
                 MAX(chal_id) AS latest_chal_id,
                 MAX(timestamp) AS latest_timestamp,
                 MIN(start_time) AS start_time
             FROM acct_challenges
-            GROUP BY acct_id, pro_id
+            GROUP BY score_id, pro_id
         )
         SELECT
-            COALESCE(fac.acct_id, acc.acct_id) AS acct_id,
+            COALESCE(fac.score_id, acc.score_id) AS score_id,
             COALESCE(fac.chal_id, acc.latest_chal_id) AS chal_id,
             COALESCE(fac.first_ac_timestamp, acc.latest_timestamp) AS timestamp,
             COALESCE(fac.fail_cnt, acc.total_challenges) AS fail_cnt,
+            fac.score_id IS NOT NULL AS is_ac,
             CASE
-                WHEN fac.acct_id IS NOT NULL THEN
+                WHEN fac.score_id IS NOT NULL THEN
                     (EXTRACT(EPOCH FROM (fac.first_ac_timestamp - fac.start_time))::integer / 60)
                     + (fac.fail_cnt * $12)::integer
                 ELSE 0
             END AS score
         FROM first_ac_challenges fac
         FULL OUTER JOIN acct_challenge_counts acc
-            ON fac.acct_id = acc.acct_id AND fac.pro_id = acc.pro_id
-        ORDER BY acct_id;
+            ON fac.score_id = acc.score_id AND fac.pro_id = acc.pro_id
+        ORDER BY score_id;
         ''', contest_id, pro_id, before_time,
             int(score_context.session_type),
             int(ContestTimeMode.FLEXIBLE),
             int(UserStatus.APPROVED),
             int(UserStatus.ADMIN),
-            score_context.use_stored_sessions,
+            score_context.acct_id,
             score_context.visible_elapsed,
             invalid_states,
             ChalConst.STATE_AC,
@@ -922,14 +1065,14 @@ class ContestService:
             return {}
 
         scores = {
-            acct_id: {
-                'acct_id': acct_id,
+            score_id: {
                 'chal_id': chal_id,
                 'score': score,
-                'timestamp': first_ac_timestamp,
-                'fail_cnt': fail_cnt
+                'timestamp': timestamp,
+                'fail_cnt': fail_cnt,
+                'is_ac': is_ac,
             }
-            for acct_id, chal_id, first_ac_timestamp, fail_cnt, score in res
+            for score_id, chal_id, timestamp, fail_cnt, is_ac, score in res
         }
 
         return scores
@@ -951,23 +1094,24 @@ class ContestService:
             SELECT
                 "challenge"."chal_id",
                 "challenge"."pro_id",
-                "challenge"."acct_id",
+                account_windows.score_id,
                 "challenge"."timestamp",
                 ROUND("total_result"."rate", problem.rate_precision) AS rate,
 
                 ROW_NUMBER() OVER (
-                    PARTITION BY "challenge"."pro_id", "challenge"."acct_id"
+                    PARTITION BY "challenge"."pro_id", account_windows.score_id
                     ORDER BY "total_result"."rate" DESC, "challenge"."timestamp" ASC
                 ) AS rank,
 
                 COUNT(*) OVER (
-                    PARTITION BY "challenge"."pro_id", "challenge"."acct_id"
+                    PARTITION BY "challenge"."pro_id", account_windows.score_id
                     ORDER BY "challenge"."timestamp" ASC
                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                 ) AS challenge_count_before_first_max_rate_challenge
             FROM "challenge"
             INNER JOIN account_windows
                 ON account_windows.acct_id = challenge.acct_id
+                AND challenge.contest_session_id IS NOT DISTINCT FROM account_windows.virtual_session_id
             INNER JOIN "total_result"
                 ON "challenge"."contest_id" = $1 AND "challenge"."pro_id" = ANY($2)
                 AND ($10::bigint IS NULL OR challenge.acct_id = $10)
@@ -978,23 +1122,25 @@ class ContestService:
                     OR "challenge"."timestamp" <= account_windows.start_time + $9::interval
                 )
                 AND "challenge"."chal_id" = "total_result"."chal_id"
+                AND (account_windows.virtual_session_id IS NULL
+                     OR total_result.state NOT IN ({ChalConst.STATE_NOTSTARTED}, {ChalConst.STATE_JUDGE}))
             INNER JOIN "problem"
             ON "problem"."pro_id" = "challenge"."pro_id"
         )
         SELECT
             pro_id,
-            acct_id,
+            score_id,
             chal_id,
             rate AS score,
             timestamp AS best_timestamp,
             challenge_count_before_first_max_rate_challenge AS challenges_before
         FROM ranked_challenges
         WHERE rank = 1
-        ORDER BY acct_id;
+        ORDER BY score_id;
         ''', contest_id, pro_ids, before_time,
             int(score_context.session_type), int(ContestTimeMode.FLEXIBLE),
             int(UserStatus.APPROVED), int(UserStatus.ADMIN),
-            score_context.use_stored_sessions,
+            score_context.acct_id,
             score_context.visible_elapsed, acct_id,
         )
 
@@ -1010,15 +1156,21 @@ class ContestService:
         acct_id: int | None = None,
     ) -> dict:
         score_context = score_context or ContestScoreboardContext.official()
+        subtask_table = ("virtual_subtask_result"
+                         if score_context.session_type is ContestSessionType.VIRTUAL else "subtask_result")
         res = await self.db.fetch(f'''
         WITH {_SCORE_ACCOUNT_WINDOWS_CTE},
         contest_challenges AS (
-            SELECT challenge.chal_id, challenge.acct_id, challenge.pro_id, challenge.timestamp
+            SELECT challenge.chal_id, account_windows.score_id, challenge.pro_id, challenge.timestamp
             FROM challenge
             INNER JOIN account_windows
                 ON account_windows.acct_id = challenge.acct_id
+                AND challenge.contest_session_id IS NOT DISTINCT FROM account_windows.virtual_session_id
+            INNER JOIN total_result ON total_result.chal_id = challenge.chal_id
             WHERE challenge.contest_id = $1
               AND challenge.pro_id = ANY($2)
+              AND (account_windows.virtual_session_id IS NULL
+                   OR total_result.state NOT IN ({ChalConst.STATE_NOTSTARTED}, {ChalConst.STATE_JUDGE}))
               AND ($10::bigint IS NULL OR challenge.acct_id = $10)
               AND challenge.timestamp >= account_windows.start_time
               AND challenge.timestamp < LEAST(account_windows.end_time, $3::timestamptz)
@@ -1027,37 +1179,31 @@ class ContestService:
                   OR challenge.timestamp <= account_windows.start_time + $9::interval
               )
         ),
-        problem_tests AS (
-            SELECT pro_id, subtask_id
-            FROM subtask_config
-            WHERE pro_id = ANY($2)
-        ),
         individual_test_results AS (
             SELECT
-                cc.acct_id,
+                cc.score_id,
                 cc.chal_id,
-                pt.pro_id,
-                pt.subtask_id,
+                cc.pro_id,
+                t.subtask_id,
                 t.rate,
                 cc.timestamp
-            FROM problem_tests pt
-            JOIN subtask_result t ON pt.pro_id = t.pro_id AND pt.subtask_id = t.subtask_id
-            JOIN contest_challenges cc ON t.chal_id = cc.chal_id AND pt.pro_id = cc.pro_id
+            FROM contest_challenges cc
+            JOIN {subtask_table} t ON t.chal_id = cc.chal_id AND t.pro_id = cc.pro_id
         ),
         ranked_results AS (
             SELECT
-                acct_id,
+                score_id,
                 chal_id,
                 pro_id,
                 subtask_id,
                 rate,
                 timestamp,
-                ROW_NUMBER() OVER (PARTITION BY acct_id, pro_id, subtask_id ORDER BY rate DESC, timestamp ASC) AS rank
+                ROW_NUMBER() OVER (PARTITION BY score_id, pro_id, subtask_id ORDER BY rate DESC, timestamp ASC) AS rank
             FROM individual_test_results
         ),
         best_individual_results AS (
             SELECT
-                acct_id,
+                score_id,
                 chal_id,
                 pro_id,
                 subtask_id,
@@ -1068,49 +1214,47 @@ class ContestService:
         ),
         aggregated_results AS (
             SELECT
-                acct_id,
+                score_id,
                 pro_id,
                 SUM(best_rate) AS total_rate,
                 MAX(chal_id) AS last_chal_id,
                 MAX(timestamp) AS best_timestamp
             FROM best_individual_results
-            GROUP BY acct_id, pro_id
+            GROUP BY score_id, pro_id
         ),
         challenge_counts AS (
             SELECT
-                ar.acct_id,
+                ar.score_id,
                 ar.pro_id,
                 COUNT(DISTINCT cc.chal_id) AS challenges_before
             FROM aggregated_results ar
-            JOIN contest_challenges cc ON cc.acct_id = ar.acct_id AND cc.pro_id = ar.pro_id
+            JOIN contest_challenges cc ON cc.score_id = ar.score_id AND cc.pro_id = ar.pro_id
             WHERE cc.chal_id <= ar.last_chal_id
-            GROUP BY ar.acct_id, ar.pro_id
+            GROUP BY ar.score_id, ar.pro_id
         )
         SELECT
             ar.pro_id,
-            ar.acct_id,
+            ar.score_id,
             ar.last_chal_id AS chal_id,
             ROUND(ar.total_rate, problem.rate_precision) AS score,
             ar.best_timestamp,
             cc.challenges_before
         FROM aggregated_results ar
-        JOIN challenge_counts cc ON ar.acct_id = cc.acct_id AND ar.pro_id = cc.pro_id
-        JOIN account a ON ar.acct_id = a.acct_id
+        JOIN challenge_counts cc ON ar.score_id = cc.score_id AND ar.pro_id = cc.pro_id
         INNER JOIN problem ON problem.pro_id = ar.pro_id
-        ORDER BY ar.acct_id, ar.pro_id;
+        ORDER BY ar.score_id, ar.pro_id;
         ''', contest_id, pro_ids, before_time,
             int(score_context.session_type), int(ContestTimeMode.FLEXIBLE),
             int(UserStatus.APPROVED), int(UserStatus.ADMIN),
-            score_context.use_stored_sessions, score_context.visible_elapsed, acct_id)
+            score_context.acct_id, score_context.visible_elapsed, acct_id)
 
         return self._group_ioi_scores(res)
 
     @staticmethod
     def _group_ioi_scores(rows):
         scores = {}
-        for pro_id, acct_id, chal_id, score, timestamp, fail_cnt in rows:
-            scores.setdefault(pro_id, {})[acct_id] = {
-                'acct_id': acct_id,
+        for pro_id, score_id, chal_id, score, timestamp, fail_cnt in rows:
+            scores.setdefault(pro_id, {})[score_id] = {
                 'chal_id': chal_id,
                 'score': score,
                 'timestamp': timestamp,

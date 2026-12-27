@@ -3,6 +3,7 @@ import time
 import zlib
 
 from handlers.base import ActionDispatcher, RequestHandler, reqenv, require_permission
+from services.contest_access import ContestPermission
 from services.chal import ChalConst, ChalService, Compiler
 from services.judge import JudgeServerClusterService
 from services.pro import ProService, ProConst, ProType
@@ -118,7 +119,7 @@ class ProblemSubmitHandler(RequestHandler):
 
         if hasattr(self, "contest") and self.contest:
             priority = ChalConst.CONTEST_PRI
-            if not self.contest.is_running() and not self.contest.is_admin(self.acct):
+            if not self.contest_access.has(ContestPermission.SUBMIT):
                 return self.error(("Eacces", "Permission denied"))
 
             if not self.contest.is_pro(pro_id):
@@ -144,7 +145,8 @@ class ProblemSubmitHandler(RequestHandler):
             return self.error(("Eacces", "Problem did not allow submit"))
 
         err, chal_id = await ChalService.inst.add_chal(
-            pro_id, self.acct.acct_id, contest_id, compiler_type, code, pro.problem_type
+            pro_id, self.acct.acct_id, contest_id, compiler_type, code, pro.problem_type,
+            contest_session_id=self.virtual_session.session_id if self.virtual_session else None,
         )
         if err:
             return self.error(err)
@@ -159,14 +161,10 @@ class ProblemSubmitHandler(RequestHandler):
         if err:
             return self.error(err)
 
-        # Only filter system-test if in contest AND contest has system test enabled
-        # Contest Admin always runs full test (include system-test)
+        # The full-test exception applies to official contest admins, not Virtual attempts.
         include_system_test = True
         if self.contest and self.contest.enable_system_test:
-            # Check if user is contest admin
-            is_admin = self.contest.is_admin(self.acct)
-            if not is_admin:
-                include_system_test = False  # Regular users only run pretest during contest
+            include_system_test = self.contest_access.is_admin
 
         err, _ = await ChalService.inst.emit_chal(
             chal_id,
@@ -180,7 +178,7 @@ class ProblemSubmitHandler(RequestHandler):
         if err:
             return self.error(err)
 
-        if pro.status == ProConst.STATUS_ONLINE:
+        if pro.status == ProConst.STATUS_ONLINE and not self.virtual_session:
             await self.rs.publish("challist_sub", str(1))
 
         await self.add_log(
@@ -308,13 +306,15 @@ class ProblemSubmitHandler(RequestHandler):
             contest is None
             and not self.acct.is_kernel()  # not in contest
             or contest
-            and contest.member_is_status(self.acct, UserStatus.APPROVED)
+            and (self.virtual_session or contest.member_is_status(self.acct, UserStatus.APPROVED))
         )
 
         name = ""
         crc32 = ""
         if contest:
             name = f"contest_{contest.contest_id}_acct_{self.acct.acct_id}_pro_{pro_id}_compiler_{compiler_type}"
+            if self.virtual_session:
+                name += f"_virtual_{self.virtual_session.session_id}"
             serialized_code = (
                 code
                 if isinstance(code, str)
@@ -349,7 +349,9 @@ class ProblemSubmitHandler(RequestHandler):
         if contest:
             await self.rs.sadd(name, crc32)
             await self.rs.expire(
-                name, time=contest.configured_session().duration
+                name, time=(
+                    self.contest_session.duration if self.virtual_session else contest.configured_session().duration
+                )
             )
 
         return None

@@ -68,7 +68,9 @@ class ManageProListHandler(RequestHandler):
                     SELECT "challenge"."chal_id", "challenge"."compiler_type" FROM "challenge"
                     INNER JOIN "total_result"
                     ON "challenge"."chal_id" = "total_result"."chal_id"
-                    WHERE "pro_id" = $1 AND "total_result"."state" = {ChalConst.STATE_NOTSTARTED};
+                    WHERE "pro_id" = $1
+                      AND "challenge"."contest_session_id" IS NULL
+                      AND "total_result"."state" = {ChalConst.STATE_NOTSTARTED};
                 """,
                 pro_id,
             )
@@ -120,7 +122,7 @@ class ManageProListHandler(RequestHandler):
                     SELECT "challenge"."chal_id", "challenge"."compiler_type" FROM "challenge"
                     INNER JOIN "total_result"
                     ON "challenge"."chal_id" = "total_result"."chal_id"
-                    WHERE "pro_id" = $1;
+                    WHERE "pro_id" = $1 AND "challenge"."contest_session_id" IS NULL;
                 """,
                 pro_id,
             )

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from handlers.chal_ws import ChalListStateCallback, ChalStateCallback
 from handlers.base import UnifiedWebSocketHandler
-from services.chal import ChalConst, ChalService, MessageType, TotalResult
+from services.chal import ChalConst, ChalService, MessageType, TestdataResult, TotalResult
 from services.contests import ChallengeResultStyle
 from services.user import UserService
 
@@ -14,7 +14,7 @@ from services.user import UserService
 class TestChallengeWebSocketStyle(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.channel = ChalStateCallback()
-        self.challenge = SimpleNamespace(chal_id=4, pro_id=7)
+        self.challenge = SimpleNamespace(chal_id=4, pro_id=7, contest_session_id=None)
         self.options = {}
         self.access = SimpleNamespace(
             contest=SimpleNamespace(
@@ -22,7 +22,7 @@ class TestChallengeWebSocketStyle(unittest.IsolatedAsyncioTestCase):
                 pro_list={7: self.options},
                 configured_session=lambda: SimpleNamespace(is_running=Mock(return_value=True)),
             ),
-            session=SimpleNamespace(is_running=Mock(return_value=True)),
+            hide_system_test_results=True,
             resolved_at=None,
         )
         pretest = SimpleNamespace(is_system_test=lambda: False)
@@ -69,6 +69,25 @@ class TestChallengeWebSocketStyle(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNone(hidden)
         self.assertEqual(visible, {"chal_id": 4, "state_count": {1: 1}})
+
+    async def test_virtual_history_uses_original_testdata_tags(self):
+        self.challenge.contest_session_id = 12
+        self.options["challenge_style"] = ChallengeResultStyle.FULL
+        self.config.testdatas = {1: self.config.testdatas[2]}
+        results = {
+            1: TestdataResult(1, ChalConst.STATE_AC, 1, 1, "", MessageType.NONE, system_test=False),
+            2: TestdataResult(2, ChalConst.STATE_SKIPPED, 0, 0, "", MessageType.NONE, system_test=True),
+            3: TestdataResult(3, ChalConst.STATE_WA, 1, 1, "", MessageType.NONE, system_test=False),
+        }
+        service = SimpleNamespace(get_testdata_results=AsyncMock(return_value=(None, results)))
+        with patch.object(ChalService, "inst", service, create=True):
+            snapshot = await self.channel._apply_contest_style(
+                self.challenge, self.config, self.access,
+                {"chal_id": 4, "total_result": {}, "testdata_results": {
+                    key: {"status": result.state} for key, result in results.items()
+                }},
+            )
+        self.assertEqual(set(snapshot["testdata_results"]), {1, 3})
 
     async def test_list_snapshot_applies_contest_code_visibility(self):
         channel = ChalListStateCallback()

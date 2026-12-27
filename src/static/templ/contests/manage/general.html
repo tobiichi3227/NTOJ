@@ -124,6 +124,7 @@
 
                 allow_compilers: allow_compilers,
                 is_public_scoreboard: public_scoreboard,
+                allow_virtual: $("#allowVirtual").is(":checked"),
                 allow_view_other_page: allow_view_other_page,
                 hide_admin: hide_admin,
                 submission_cd_time: submit_cd_time,
@@ -259,6 +260,11 @@
         <div class="mb-1 form-check">
             <label for="publicScoreboard" class="form-check-label">Public Scoreboard</label>
             <input type="checkbox" id="publicScoreboard" class="form-check-input" {% if contest.is_public_scoreboard %} checked {% end %}>
+        </div>
+
+        <div class="mb-1 form-check">
+            <label for="allowVirtual" class="form-check-label">Allow Virtual Participation After Contest</label>
+            <input type="checkbox" id="allowVirtual" class="form-check-input" {% if contest.allow_virtual %} checked {% end %}>
         </div>
 
         <div class="mb-1 form-check">

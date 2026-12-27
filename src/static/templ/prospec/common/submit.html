@@ -72,7 +72,7 @@
 
             let url = '';
             if (contest_id !== "0") {
-                url = `{{ url('/be/contests/${contest_id}/submit') }}`;
+                url = "{{ url('/be' + contest_path + '/submit') }}";
             } else {
                 url = `{{ url('/be/submit') }}`;
             }
@@ -81,7 +81,7 @@
                 res = JSON.parse(res);
                 if (res.status == 'S') {
                     if (contest_id !== "0") {
-                        url = `{{ url('/contests/${contest_id}/chal/${res.data}/') }}`;
+                        url = `{{ url(contest_path + '/chal/${res.data}/') }}`;
                     } else {
                         url = `{{ url('/chal/${res.data}/') }}`;
                     }

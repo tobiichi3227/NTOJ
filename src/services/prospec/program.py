@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from services.contest_session import ContestSessionType
 from services.pro import BaseConfig, CheckerType, Limit, ProblemConfig, SummaryType
 
 logger = logging.getLogger("tornado.application")
@@ -191,6 +192,45 @@ async def program_config_transaction(con, pro_id, problem_type, config):
         raise
 
 
+def _judge_plan(config: ProblemConfig, include_system_test: bool):
+    """Select runnable subtasks and the result rows that must not be judged."""
+    from services.chal import ChalConst
+
+    subtasks = {}
+    skipped_testdatas = set()
+    excluded_subtasks = {}
+    for subtask_id, config_item in config.subtask_configs.items():
+        testdatas = []
+        for testdata in config_item.testdatas:
+            if include_system_test or not (config_item.is_system_test() or testdata.is_system_test()):
+                testdatas.append(testdata.testdata_id)
+            else:
+                skipped_testdatas.add(testdata.testdata_id)
+
+        if not include_system_test and not testdatas:
+            excluded_subtasks[subtask_id] = ChalConst.STATE_SKIPPED
+            continue
+        subtasks[subtask_id] = {
+            "id": subtask_id,
+            "score": config_item.rate,
+            "testdatas": testdatas,
+            "dependency_subtasks": list(config_item.dependency_subtasks),
+        }
+
+    if not include_system_test:
+        # Check dependencies against the complete set, not against an iteration prefix.
+        while invalid := [
+            key for key, subtask in subtasks.items()
+            if any(dep not in subtasks for dep in subtask["dependency_subtasks"])
+        ]:
+            for key in invalid:
+                skipped_testdatas.update(subtasks.pop(key)["testdatas"])
+                excluded_subtasks[key] = ChalConst.STATE_JE
+
+    runnable_testdatas = {td for subtask in subtasks.values() for td in subtask["testdatas"]}
+    return list(subtasks.values()), runnable_testdatas, skipped_testdatas - runnable_testdatas, excluded_subtasks
+
+
 async def emit_program_chal(
     spec,
     db,
@@ -204,9 +244,11 @@ async def emit_program_chal(
     priority: int,
     skip_nonac: bool = False,
     include_system_test: bool = True,
+    *,
+    contest_session_id: int | None = None,
 ) -> tuple[None, None] | tuple[tuple[str, str], None]:
     """Emit a compiled-program challenge to the judge server."""
-    from services.chal import ChalConst, COMPILER_INFOS
+    from services.chal import ChalConst, COMPILER_INFOS, MessageType
     from services.judge import JudgeServerClusterService
 
     assert ChalConst.NORMAL_PRI <= priority <= ChalConst.NORMAL_REJUDGE_PRI
@@ -218,112 +260,36 @@ async def emit_program_chal(
 
     limits = config.limits
     limit = limits.get(str(compiler_type), limits['default'])
+    subtasks, need_judge_testdatas, skipped_testdatas, excluded_subtasks = _judge_plan(config, include_system_test)
+    virtual = contest_session_id is not None
+    subtask_table = "virtual_subtask_result" if virtual else "subtask_result"
+    testdata_table = "virtual_testdata_result" if virtual else "testdata_result"
 
     try:
         async with db.acquire() as con:
             async with con.transaction():
+                if virtual and include_system_test:
+                    await con.execute("UPDATE challenge SET virtual_full_test = true WHERE chal_id = $1", chal_id)
                 await con.execute('UPDATE total_result SET state = $1 WHERE chal_id = $2;', ChalConst.STATE_JUDGE, chal_id)
-                await con.execute('UPDATE subtask_result SET state = $1 WHERE chal_id = $2;', ChalConst.STATE_JUDGE, chal_id)
+                await con.execute(f'UPDATE {subtask_table} SET state = $1 WHERE chal_id = $2;', ChalConst.STATE_JUDGE, chal_id)
 
-                need_judge_testdatas: set[int] = set()
-                subtasks = []
-
-                if include_system_test:
-                    # Include all subtasks and testdatas
-                    for subtask_id, subtask_config in config.subtask_configs.items():
-                        t = [testdata.testdata_id for testdata in subtask_config.testdatas]
-                        need_judge_testdatas.update(t)
-                        subtasks.append({
-                            "id": subtask_id,
-                            "score": subtask_config.rate,
-                            "testdatas": t,
-                            "dependency_subtasks": list(subtask_config.dependency_subtasks),
-                        })
-                else:
-                    # Pretest mode: exclude system-test tagged subtasks and testdatas
-                    from services.chal import SubtaskResult, TestdataResult, ChalService, MessageType
-
-                    system_test_subtasks = config.get_system_test_subtasks()
-
-                    # Mark entire system-test subtasks as SKIPPED
-                    for subtask_id, subtask_config in system_test_subtasks.items():
-                        await ChalService.inst.update_subtask_result(
-                            chal_id,
-                            SubtaskResult(subtask_id, ChalConst.STATE_SKIPPED, 0, 0, decimal.Decimal()),
-                            con=con,
+                for state in (ChalConst.STATE_SKIPPED, ChalConst.STATE_JE):
+                    ids = [sid for sid, result in excluded_subtasks.items() if result == state]
+                    if ids:
+                        await con.execute(
+                            f"""UPDATE {subtask_table} SET state = $1, time = 0, memory = 0, rate = 0
+                               WHERE chal_id = $2 AND subtask_id = ANY($3)""",
+                            state, chal_id, ids,
                         )
-                        # Mark all testdatas in this system-test subtask as SKIPPED
-                        for testdata in subtask_config.testdatas:
-                            await ChalService.inst.update_testdata_result(
-                                chal_id,
-                                TestdataResult(testdata.testdata_id, ChalConst.STATE_SKIPPED, 0, 0, "", MessageType.NONE),
-                                con=con,
-                            )
+                if skipped_testdatas:
+                    await con.execute(
+                        f"""UPDATE {testdata_table}
+                           SET state = $1, time = 0, memory = 0, message = '', message_type = $2
+                           WHERE chal_id = $3 AND id = ANY($4)""",
+                        ChalConst.STATE_SKIPPED, MessageType.NONE, chal_id, list(skipped_testdatas),
+                    )
 
-                    # Process pretest subtasks (non-system-test subtasks)
-                    pretest_subtasks = config.get_pretest_subtasks()
-                    for subtask_id, subtask_config in pretest_subtasks.items():
-                        # Filter out system-test tagged testdatas within this subtask
-                        pretest_testdatas = []
-                        for testdata in subtask_config.testdatas:
-                            if testdata.is_system_test():
-                                # Mark individual system-test testdata as SKIPPED
-                                await ChalService.inst.update_testdata_result(
-                                    chal_id,
-                                    TestdataResult(testdata.testdata_id, ChalConst.STATE_SKIPPED, 0, 0, "", MessageType.NONE),
-                                    con=con,
-                                )
-                            else:
-                                pretest_testdatas.append(testdata.testdata_id)
-
-                        # Only include subtask if it has at least one pretest testdata
-                        if pretest_testdatas:
-                            subtasks.append({
-                                "id": subtask_id,
-                                "score": subtask_config.rate,
-                                "testdatas": pretest_testdatas,
-                                "dependency_subtasks": list(subtask_config.dependency_subtasks),
-                            })
-                        else:
-                            # Subtask has no pretest testdatas, mark as SKIPPED
-                            await ChalService.inst.update_subtask_result(
-                                chal_id,
-                                SubtaskResult(subtask_id, ChalConst.STATE_SKIPPED, 0, 0, decimal.Decimal()),
-                                con=con,
-                            )
-
-                    run_subtasks = {subtask['id'] for subtask in subtasks}
-                    while True:
-                        newly_invalid = [
-                            subtask
-                            for subtask in subtasks
-                            if subtask['id'] in run_subtasks
-                            and any(
-                                dep not in run_subtasks
-                                for dep in subtask['dependency_subtasks']
-                            )
-                        ]
-                        if not newly_invalid:
-                            break
-
-                        for subtask in newly_invalid:
-                            run_subtasks.remove(subtask['id'])
-                            await ChalService.inst.update_subtask_result(
-                                chal_id,
-                                SubtaskResult(subtask['id'], ChalConst.STATE_JE, 0, 0, decimal.Decimal()),
-                                con=con,
-                            )
-                            for testdata_id in subtask['testdatas']:
-                                await ChalService.inst.update_testdata_result(
-                                    chal_id,
-                                    TestdataResult(testdata_id, ChalConst.STATE_SKIPPED, 0, 0, "", MessageType.NONE),
-                                    con=con,
-                                )
-
-                    subtasks = [subtask for subtask in subtasks if subtask['id'] in run_subtasks]
-                    need_judge_testdatas = {testdata_id for subtask in subtasks for testdata_id in subtask['testdatas']}
-
-                await con.execute('UPDATE testdata_result SET state = $1 WHERE chal_id = $2 AND id = ANY($3);',
+                await con.execute(f'UPDATE {testdata_table} SET state = $1 WHERE chal_id = $2 AND id = ANY($3);',
                                 ChalConst.STATE_JUDGE, chal_id, list(need_judge_testdatas))
     except Exception as e:
         logger.error(f"Failed to update results for chal {chal_id}: {e} when emit_chal", exc_info=True)
@@ -349,13 +315,13 @@ async def emit_program_chal(
         for subtask_id in config.subtask_configs:
             await ChalService.inst.update_subtask_result(
                 chal_id,
-                SubtaskResult(subtask_id, ChalConst.STATE_ERR, 0, 0, decimal.Decimal())
+                SubtaskResult(subtask_id, ChalConst.STATE_ERR, 0, 0, decimal.Decimal()), virtual=virtual,
             )
 
         for testdata_id in need_judge_testdatas:
             await ChalService.inst.update_testdata_result(
                 chal_id,
-                TestdataResult(testdata_id, ChalConst.STATE_ERR, 0, 0, "", MessageType.NONE)
+                TestdataResult(testdata_id, ChalConst.STATE_ERR, 0, 0, "", MessageType.NONE), virtual=virtual,
             )
 
         return None, None
@@ -407,6 +373,7 @@ async def emit_program_chal(
         },
         pro_id,
         contest_id,
+        **({"contest_session_id": contest_session_id} if contest_session_id is not None else {}),
     )
     await rs.hdel('rate', str(acct_id))
 
@@ -423,6 +390,8 @@ async def add_program_chal(
     compiler_type: int,
     code: str | dict[str, str],
     config: ProblemConfig,
+    *,
+    contest_session_id: int | None = None,
 ) -> tuple[None, int] | tuple[tuple[str, str], None]:
     """Add a compiled-program challenge."""
     from services.chal import COMPILER_INFOS
@@ -441,16 +410,32 @@ async def add_program_chal(
     try:
         async with db.acquire() as con:
             async with con.transaction():
-                result = await con.fetch(
-                    '''
-                        INSERT INTO "challenge" ("pro_id", "acct_id", "compiler_type", "contest_id")
-                        VALUES ($1, $2, $3, $4) RETURNING "chal_id";
-                    ''',
-                    pro_id,
-                    acct_id,
-                    compiler_type,
-                    contest_id,
-                )
+                if contest_session_id is not None:
+                    session = await con.fetchrow(
+                        """SELECT start_time, end_time FROM contest_sessions
+                           WHERE session_id = $1 AND contest_id = $2 AND acct_id = $3
+                             AND session_type = $4 FOR UPDATE""",
+                        contest_session_id, contest_id, acct_id, ContestSessionType.VIRTUAL,
+                    )
+                    now = await con.fetchval("SELECT statement_timestamp()")
+                    if session is None or not session["start_time"] <= now < session["end_time"]:
+                        return ('Etime', 'Virtual attempt is not running'), None
+                    result = await con.fetch(
+                        """INSERT INTO challenge (pro_id, acct_id, compiler_type, contest_id, contest_session_id, timestamp)
+                           VALUES ($1, $2, $3, $4, $5, $6) RETURNING chal_id""",
+                        pro_id, acct_id, compiler_type, contest_id, contest_session_id, now,
+                    )
+                else:
+                    result = await con.fetch(
+                        '''
+                            INSERT INTO "challenge" ("pro_id", "acct_id", "compiler_type", "contest_id")
+                            VALUES ($1, $2, $3, $4) RETURNING "chal_id";
+                        ''',
+                        pro_id,
+                        acct_id,
+                        compiler_type,
+                        contest_id,
+                    )
                 if len(result) != 1:
                     return ('Eunk', 'Unknown error'), None
                 result = result[0]
@@ -467,8 +452,24 @@ async def add_program_chal(
                     insert_testdata_values.append((chal_id, pro_id, testdata_id))
 
                 await con.execute('INSERT INTO total_result (chal_id) VALUES ($1)', chal_id)
-                await con.executemany('INSERT INTO subtask_result (chal_id, pro_id, subtask_id) VALUES ($1, $2, $3);', insert_subtask_values)
-                await con.executemany('INSERT INTO testdata_result (chal_id, pro_id, id) VALUES ($1, $2, $3);', insert_testdata_values)
+                subtask_table = "virtual_subtask_result" if contest_session_id is not None else "subtask_result"
+                await con.executemany(f'INSERT INTO {subtask_table} (chal_id, pro_id, subtask_id) VALUES ($1, $2, $3);', insert_subtask_values)
+                if contest_session_id is not None:
+                    subtask_ids = {testdata_id: [] for testdata_id in need_judge_testdatas}
+                    for subtask in config.subtask_configs.values():
+                        for testdata_id in {td.testdata_id for td in subtask.testdatas}:
+                            subtask_ids[testdata_id].append(subtask.subtask_id)
+                    await con.executemany(
+                        """INSERT INTO virtual_testdata_result (chal_id, pro_id, id, system_test, subtask_ids)
+                           VALUES ($1, $2, $3, $4, $5)""",
+                        [(chal_id, pro_id, testdata_id, config.testdatas[testdata_id].is_system_test(),
+                          subtask_ids[testdata_id]) for testdata_id in need_judge_testdatas],
+                    )
+                else:
+                    await con.executemany(
+                        'INSERT INTO testdata_result (chal_id, pro_id, id) VALUES ($1, $2, $3);',
+                        insert_testdata_values,
+                    )
 
                 try:
                     os.mkdir(f'code/{chal_id}')

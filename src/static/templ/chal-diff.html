@@ -33,6 +33,9 @@
     <div class="d-flex flex-wrap gap-3 mb-3">
         {% for label, chal in zip(('Before', 'After'), challenges) %}
             {% set prefix = f'/contests/{chal.contest_id}' if chal.contest_id else '' %}
+            {% if chal.contest_session_id is not None %}
+                {% set prefix = f'{prefix}/virtual/{chal.contest_session_id}' %}
+            {% end %}
             <a href="{{ url(f'{prefix}/chal/{chal.chal_id}/') }}">{{ label }}: #{{ chal.chal_id }}</a>
         {% end %}
     </div>

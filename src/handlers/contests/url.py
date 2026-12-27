@@ -1,5 +1,5 @@
 from handlers.chal import ChalListHandler, ChalHandler
-from handlers.contests.contests import ContestInfoHandler, ContestListHandler
+from handlers.contests.contests import ContestInfoHandler, ContestListHandler, ContestVirtualHandler
 from handlers.contests.manage.url import get_contests_manage_url
 from handlers.contests.proset import ContestProsetHandler
 from handlers.contests.reg import ContestRegHandler
@@ -14,20 +14,27 @@ def get_contests_url(db, rs, pool):
         'db': db,
         'rs': rs,
     }
+    contest = r'/contests/\d+'
+    virtual = contest + r'/virtual'
+    attempt = virtual + r'/\d+'
+    contest_or_attempt = rf'{contest}(?:/virtual/\d+)?'
+    page = '/be' + contest_or_attempt
 
     return [
         (r'/be/contests', ContestListHandler, args),
-        (r'/be/contests/\d+', ContestInfoHandler, args),
-        (r'/be/contests/\d+/info', ContestInfoHandler, args),
-        (r'/contests/\d+/pro/(\d+)/(.+)', ProStaticHandler, {'db': db, 'rs': rs, 'path': 'problem'}),
-        (r'/be/contests/\d+/pro/(\d+)', ProHandler, args),
-        (r'/be/contests/\d+/proset', ContestProsetHandler, args),
-        (r'/be/contests/\d+/chal', ChalListHandler, args),
-        (r'/be/contests/\d+/chal/(\d+)', ChalHandler, args),
-        (r'/be/contests/\d+/submit/(\d+)', SubmitHandler, args),
-        (r'/be/contests/\d+/submit', SubmitHandler, args),
-        (r'/be/contests/\d+/reg', ContestRegHandler, args),
-        (r'/be/contests/\d+/scoreboard', ContestScoreboardHandler, args),
-        (r'/be/contests/\d+/qa', ContestQAHandler, args),
-        # ('/contests/pro/(.+)', args),  # Experiment Problem UI
+        ('/be' + contest, ContestInfoHandler, args),
+        ('/be' + contest + '/info', ContestInfoHandler, args),
+        ('/be' + virtual, ContestVirtualHandler, args),
+        ('/be' + attempt, ContestVirtualHandler, args),
+        (contest_or_attempt + r'/pro/(\d+)/(.+)', ProStaticHandler, {**args, 'path': 'problem'}),
+        (page + r'/pro/(\d+)', ProHandler, args),
+        (page + '/proset', ContestProsetHandler, args),
+        (page + '/chal', ChalListHandler, args),
+        (page + r'/chal/(\d+)', ChalHandler, args),
+        (page + r'/submit/(\d+)', SubmitHandler, args),
+        (page + '/submit', SubmitHandler, args),
+        (page + '/scoreboard', ContestScoreboardHandler, args),
+        ('/be' + attempt + '/announcements', ContestQAHandler, args),
+        ('/be' + contest + '/reg', ContestRegHandler, args),
+        ('/be' + contest + '/qa', ContestQAHandler, args),
     ] + get_contests_manage_url(db, rs, pool)

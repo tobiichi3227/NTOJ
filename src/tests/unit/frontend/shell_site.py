@@ -41,6 +41,8 @@ class ShellHandler(tornado.web.RequestHandler):
         self.finish(
             loader.load("index.html").generate(
                 og=og,
+                virtual_session=None,
+                contest_path="/contests/7" if in_contest else "",
                 user=SimpleNamespace(acct_id=1, name="tester", is_kernel=lambda: False),
                 base_url=BASE,
                 ask_cnt=0,

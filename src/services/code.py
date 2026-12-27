@@ -58,6 +58,14 @@ class CodeService:
         require_files: bool = False,
     ):
         """Return the problem type and authorized source files by filename."""
+        if chal.contest_session_id is not None:
+            if query_acct.acct_id != chal.acct_id:
+                return ('Eacces', 'Permission denied'), None, None
+            err, contest = await ContestService.inst.get_contest(chal.contest_id)
+            if err:
+                return err, None, None
+            if not contest.can_view_virtual(query_acct.acct_id):
+                return ('Eacces', 'Permission denied'), None, None
         if chal.contest_id:
             allow_statuses = ProConst.PRO_STATUS_CONTEST_USER
         elif query_acct.is_kernel():

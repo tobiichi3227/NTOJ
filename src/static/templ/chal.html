@@ -7,13 +7,9 @@
 {% set should_hide_system_test = False %}
 {% if chal.contest_id != 0 and contest is not None %}
     {% set challenge_style = contest.pro_list.get(chal.pro_id, {}).get('challenge_style', ChallengeResultStyle.FULL) %}
+    {% set should_hide_system_test = contest_access.hide_system_test_results %}
     {% if contest_access.is_admin %}
         {% set challenge_style = ChallengeResultStyle.FULL %}
-    {% else %}
-        {# Regular users: hide system-test during contest if system test is enabled #}
-        {% if contest.enable_system_test and contest_session.is_running() %}
-            {% set should_hide_system_test = True %}
-        {% end %}
     {% end %}
 {% end %}
 
@@ -277,7 +273,7 @@
                         </td>
                         {% else %}
                         <td>
-                            <a href="{{ url(f'/contests/{ chal.contest_id }/pro/{ pro.pro_id }/') }}">{{ contest_problem_prefixes(contest).get(pro.pro_id, "") }}{{ pro.pro_id }} / {{ pro.name }}</a> (<a href="{{ url(f'/contests/{ chal.contest_id }/chal/?pro_id={ pro.pro_id }') }}">chals</a>)
+                            <a href="{{ url(f'{contest_path}/pro/{ pro.pro_id }/') }}">{{ contest_problem_prefixes(contest).get(pro.pro_id, "") }}{{ pro.pro_id }} / {{ pro.name }}</a> (<a href="{{ url(f'{contest_path}/chal/?pro_id={ pro.pro_id }') }}">chals</a>)
                         </td>
                         {% end %}
                     </tr>
@@ -293,7 +289,7 @@
                         </td>
                         {% else %}
                         <td>
-                            <a href="{{ url(f'/acct/{ chal.acct_id }/') }}">{{ chal.acct_name }}</a> (<a href="{{ url(f'/contests/{ chal.contest_id }/chal/?acct_id={ chal.acct_id }') }}">chals</a>)
+                            <a href="{{ url(f'/acct/{ chal.acct_id }/') }}">{{ chal.acct_name }}</a> (<a href="{{ url(f'{contest_path}/chal/?acct_id={chal.acct_id}') }}">chals</a>)
                         </td>
                         {% end %}
                     </tr>
@@ -418,7 +414,7 @@
                         {% for testdata in chal.testdata_results.values() %}
                             {% if should_hide_system_test %}
                                 {% set td_config = pro.config.testdatas.get(testdata.testdata_id) %}
-                                {% if td_config and td_config.is_system_test() %}
+                                {% if (testdata.hidden_system_test(td_config) if virtual_session else td_config and td_config.is_system_test()) %}
                                     {% continue %}
                                 {% end %}
                             {% end %}
@@ -469,12 +465,12 @@
                             <tbody>
                             {% set effective_testdata_ids = { t.testdata_id for t in pro.config.get_effective_testdatas() } %}
                             {% for testdata_result in chal.testdata_results.values() %}
-                                {% if testdata_result.testdata_id not in effective_testdata_ids %}
+                                {% if not virtual_session and testdata_result.testdata_id not in effective_testdata_ids %}
                                     {% continue %}
                                 {% end %}
                                 {% if should_hide_system_test %}
                                     {% set td_config = pro.config.testdatas.get(testdata_result.testdata_id) %}
-                                    {% if td_config and td_config.is_system_test() %}
+                                    {% if (testdata_result.hidden_system_test(td_config) if virtual_session else td_config and td_config.is_system_test()) %}
                                         {% continue %}
                                     {% end %}
                                 {% end %}
@@ -495,7 +491,8 @@
                                         <span {% if not show_message %} style="display: none;" {% end %}> (Expand)</span>
                                     </td>
                                     <td>
-                                        {% for subtask_id in testdata_to_subtasks[testdata_result.testdata_id] %}
+                                        {% set subtask_ids = testdata_result.subtask_ids if virtual_session else testdata_to_subtasks[testdata_result.testdata_id] %}
+                                        {% for subtask_id in subtask_ids or () %}
                                             <span class="badge rounded-pill bg-secondary">{{ subtask_id + 1 }}</span>
                                         {% end %}
                                     </td>

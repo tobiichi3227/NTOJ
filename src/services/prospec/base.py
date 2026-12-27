@@ -62,6 +62,8 @@ class ProSpec(ABC):
         config,  # ProblemConfig with spec_config field
         priority: int,
         skip_nonac: bool = False,
+        *,
+        contest_session_id: int | None = None,
     ) -> tuple[None, None] | tuple[tuple[str, str], None]:
         """
         Emit challenge to judge server.
@@ -94,6 +96,8 @@ class ProSpec(ABC):
         compiler_type: int,
         code: str | dict[str, str],
         config,  # ProblemConfig with spec_config field
+        *,
+        contest_session_id: int | None = None,
     ) -> tuple[None, int] | tuple[tuple[str, str], None]:
         """
         Add a new challenge.

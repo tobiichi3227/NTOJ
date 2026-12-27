@@ -411,7 +411,9 @@ class ProStaticHandler(RequestHandler, tornado.web.StaticFileHandler):
         await super().get(f"{pro_id}/http/{path}")
 
     def set_extra_headers(self, path):
-        if path.lower().endswith(".pdf"):
+        if self.virtual_session:
+            self.set_header("Cache-Control", "private, no-store")
+        elif path.lower().endswith(".pdf"):
             self.set_header("Cache-Control", "private, no-cache")
             self.clear_header("Expires")
 
@@ -422,6 +424,8 @@ class ProStaticHandler(RequestHandler, tornado.web.StaticFileHandler):
         return super().compute_etag()
 
     def should_return_304(self):
+        if self.virtual_session:
+            return False
         if self.path.lower().endswith(".pdf"):
             # Last-Modified has second precision and misses rapid replacements.
             return self.check_etag_header()
@@ -478,7 +482,7 @@ class ProHandler(RequestHandler):
             from services.chal import ChalService
 
             err, state = await ChalService.inst.check_acct_pro_state(
-                self.acct.acct_id, pro.pro_id
+                self.acct.acct_id, pro.pro_id, include_virtual_pretests=self.contest is not None,
             )
             if err:
                 return self.error(err)

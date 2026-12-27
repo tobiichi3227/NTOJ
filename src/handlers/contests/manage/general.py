@@ -148,6 +148,9 @@ class ContestManageGeneralHandler(RequestHandler):
 
         self.contest.allow_compilers = allow_compilers
         self.contest.is_public_scoreboard = is_public_scoreboard
+        self.contest.allow_virtual = self.get_argument(
+            "allow_virtual", default=str(self.contest.allow_virtual).lower(),
+        ) == "true"
         self.contest.allow_view_other_page = allow_view_other_page
         self.contest.hide_admin = hide_admin
         self.contest.submission_cd_time = submission_cd_time
@@ -159,9 +162,11 @@ class ContestManageGeneralHandler(RequestHandler):
         if self.contest.freeze_scoreboard_period != freeze_scoreboard_period:
             self.contest.freeze_scoreboard_period = freeze_scoreboard_period
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, general_settings=True
         )
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} updated general settings of contest '{self.contest.name}'",
@@ -222,7 +227,9 @@ class ContestManageDescEditHandler(RequestHandler):
         else:
             return self.error(("Eunk", "Unknown error"))
 
-        await ContestService.inst.update_contest(self.acct, self.contest)
+        errors, _ = await ContestService.inst.update_contest(self.acct, self.contest)
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} updated contest '{self.contest.name}' description ({desc_type})",

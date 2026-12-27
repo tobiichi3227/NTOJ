@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from services.pro import CheckerType, SummaryType, ProblemConfig, Limit, SubtaskConfig
 from services.prospec.batch import BatchProblemSpec, BatchConfig, BatchTestdata
-from services.chal import Compiler, ChalConst, ChalService
+from services.chal import Compiler, ChalConst, MessageType
+from services.prospec.program import _judge_plan
 
 
 class TestBatchProblemSpecEmitChal(unittest.IsolatedAsyncioTestCase):
@@ -79,27 +80,49 @@ class TestBatchProblemSpecEmitChal(unittest.IsolatedAsyncioTestCase):
             spec_config=self.batch_config,
         )
 
+    def test_pretest_plan_preserves_shared_testdata_and_checks_all_dependencies(self):
+        config = self.problem_config
+        pretest, system_test, shared = config.testdatas.values()
+        system_test.metadata["tags"] = ["system-test"]
+        config.subtask_configs = {
+            4: SubtaskConfig(4, [shared], {3}, 0),
+            3: SubtaskConfig(3, [shared], {2}, 0),
+            2: SubtaskConfig(2, [system_test], set(), 0),
+            1: SubtaskConfig(1, [pretest], {5}, 50),
+            5: SubtaskConfig(5, [shared], set(), 50),
+            6: SubtaskConfig(6, [pretest], set(), 0, {"tags": ["system-test"]}),
+        }
+
+        subtasks, runnable, skipped, excluded = _judge_plan(config, include_system_test=False)
+
+        self.assertEqual([s["id"] for s in subtasks], [1, 5])
+        self.assertEqual(runnable, {1, 3})
+        self.assertEqual(skipped, {2})
+        self.assertEqual(excluded, {
+            2: ChalConst.STATE_SKIPPED, 3: ChalConst.STATE_JE,
+            4: ChalConst.STATE_JE, 6: ChalConst.STATE_SKIPPED,
+        })
+
     @patch('services.judge.JudgeServerClusterService')
     @patch('os.path.isfile', return_value=True)
     async def test_pretest_updates_reuse_the_transaction_connection(self, _isfile, judge):
         for testdata in self.problem_config.subtask_configs[1].testdatas:
             testdata.metadata = {'tags': ['system-test']}
-        chal = ChalService(self.fake_db, self.fake_rs)
-        with patch.object(chal, 'update_subtask_result', new_callable=AsyncMock) as subtasks, patch.object(
-            chal, 'update_testdata_result', new_callable=AsyncMock,
-        ) as testdatas:
-            judge.inst.send = AsyncMock()
-            self.assertEqual(await self.spec.emit_chal(
-                self.fake_db, self.fake_rs, 100, 1, 42, 1, Compiler.GPP,
-                self.problem_config, ChalConst.NORMAL_PRI, include_system_test=False,
-            ), (None, None))
-            self.assertEqual(
-                [(c.args[1].subtask_id, c.args[1].state) for c in subtasks.await_args_list],
-                [(1, ChalConst.STATE_SKIPPED), (2, ChalConst.STATE_JE)],
-            )
-            self.assertEqual([c.args[1].testdata_id for c in testdatas.await_args_list], [1, 2, 3])
-            for call in subtasks.await_args_list + testdatas.await_args_list:
-                self.assertIs(call.kwargs['con'], self.fake_conn)
+        judge.inst.send = AsyncMock()
+        self.assertEqual(await self.spec.emit_chal(
+            self.fake_db, self.fake_rs, 100, 1, 42, 1, Compiler.GPP,
+            self.problem_config, ChalConst.NORMAL_PRI, include_system_test=False,
+        ), (None, None))
+        self.fake_db.acquire.assert_called_once_with()
+        updates = [c.args for c in self.fake_conn.execute.await_args_list]
+        self.assertEqual([args[1:] for args in updates if "subtask_id = ANY" in args[0]], [
+            (ChalConst.STATE_SKIPPED, 100, [1]),
+            (ChalConst.STATE_JE, 100, [2]),
+        ])
+        self.assertEqual(
+            [(*args[1:4], set(args[4])) for args in updates if "message_type =" in args[0]],
+            [(ChalConst.STATE_SKIPPED, MessageType.NONE, 100, {1, 2, 3})],
+        )
 
     @patch('services.judge.JudgeServerClusterService')
     @patch('os.path.isfile')

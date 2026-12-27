@@ -90,9 +90,11 @@ class ContestManageProHandler(RequestHandler):
 
         self.contest.pro_list.pop(pro_id)
 
-        _, _ = await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, prolist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
         await self.rs.hdel(f"contest_{self.contest.contest_id}_scores", str(pro_id))
 
         await self.add_log(
@@ -165,9 +167,11 @@ class ContestManageProHandler(RequestHandler):
                 failed_remove_list.append(pro_id)
                 continue
 
-        _, _ = await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, prolist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} batch removed {len(pro_list)} problems from contest",
@@ -227,7 +231,7 @@ class ContestManageProHandler(RequestHandler):
                 result = await con.fetch(
                     """
                         SELECT chal_id, compiler_type FROM challenge
-                        WHERE contest_id = $1 AND pro_id = $2;
+                        WHERE contest_id = $1 AND pro_id = $2 AND contest_session_id IS NULL;
                     """,
                     self.contest.contest_id,
                     pro_id,
@@ -242,7 +246,7 @@ class ContestManageProHandler(RequestHandler):
                 result = await con.fetch(
                     """
                         SELECT acct_id, chal_id, compiler_type FROM challenge
-                        WHERE contest_id = $1 AND pro_id = $2;
+                        WHERE contest_id = $1 AND pro_id = $2 AND contest_session_id IS NULL;
                     """,
                     self.contest.contest_id,
                     pro_id,
@@ -277,9 +281,11 @@ class ContestManageProHandler(RequestHandler):
 
         self.contest.pro_list[pro_id]["score_type"] = ProblemScoreType(score_type)
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, prolist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
         await self.rs.hdel(f"contest_{self.contest.contest_id}_scores", str(pro_id))
         return self.error(("S", "Score type updated successfully."))
 
@@ -298,9 +304,11 @@ class ContestManageProHandler(RequestHandler):
 
         self.contest.pro_list[pro_id]["challenge_style"] = ChallengeResultStyle(challenge_style)
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, prolist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
         return self.error(("S", "Challenge style updated successfully."))
 
     @contest_manage_pro_dispatcher.action("public")
@@ -369,6 +377,7 @@ class ContestManageProHandler(RequestHandler):
                     FROM challenge
                     INNER JOIN total_result ON challenge.chal_id = total_result.chal_id
                     WHERE challenge.contest_id = $1
+                    AND challenge.contest_session_id IS NULL
                     AND challenge.pro_id = $2
                     AND total_result.state = $3;
                 """,

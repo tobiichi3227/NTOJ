@@ -1,5 +1,5 @@
 {% import config %}
-{% from services.contests import UserStatus %}
+{% if not virtual_session %}
 <script>
     function init() {
         // TODO: markdown feature
@@ -34,14 +34,18 @@
         });
     }
 </script>
+{% end %}
 
 <div class="row">
-    <div class="col-lg-5 col-12">
-        <h1>Announcement</h1>
+    <div class="{{ 'col-12' if virtual_session else 'col-lg-5 col-12' }}">
+        <h1>{{ 'Announcements' if virtual_session else 'Announcement' }}</h1>
 
         <!-- TODO: add a button to close collapse when col-12 -->
         {% if contest_session.is_started() %}
             <div class="announce" style="overflow-y:scroll; max-height: 80vh;">
+                {% if virtual_session and not announces %}
+                    <p>No announcements yet.</p>
+                {% end %}
                 {% for announce in announces %}
                     <div class="card mt-2">
                         <div class="card-body">
@@ -57,6 +61,7 @@
         {% end %}
     </div>
 
+    {% if not virtual_session %}
     <div class="col-lg-7 col-12">
         {% if contest_access.is_participant %}
         <div class="row">
@@ -122,4 +127,5 @@
             <h2>Only contestants can ask questions.</h2>
         {% end %}
     </div>
+    {% end %}
 </div>

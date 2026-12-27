@@ -1,6 +1,7 @@
 from handlers.base import reqenv, RequestHandler
 from services.contest_access import ContestPermission
 from services.contest_scoreboard import scoreboard_window
+from services.contest_session import ContestScoreboardContext
 from services.contests import ContestMode, ContestService
 from services.pro import ProConst, ProService
 from services.rate import RateService
@@ -20,7 +21,10 @@ class ContestProsetHandler(RequestHandler):
         if not self.contest_access.has(ContestPermission.VIEW_PROBLEM_SET):
             return self.error(('Eacces', 'Permission denied'))
 
-        _, acct_rates = await RateService.inst.map_rate_acct(self.acct, contest_id=self.contest.contest_id)
+        _, acct_rates = await RateService.inst.map_rate_acct(
+            self.acct, contest_id=self.contest.contest_id,
+            contest_session_id=self.virtual_session.session_id if self.virtual_session else None,
+        )
         _, prolist = await ProService.inst.list_pro(ProConst.PRO_STATUS_CONTEST_USER)
 
         prolist_order = {pro_id: idx for idx, pro_id in enumerate(self.contest.pro_list.keys())}
@@ -33,17 +37,22 @@ class ContestProsetHandler(RequestHandler):
         is_ioi = self.contest.contest_mode == ContestMode.IOI
         own_scores = {}
         if is_ioi:
-            end_time, score_context, _ = scoreboard_window(self.contest_access)
+            if self.virtual_session:
+                end_time = self.contest_access.resolved_at
+                score_context = ContestScoreboardContext.virtual(end_time - self.virtual_session.start_time, self.acct.acct_id)
+            else:
+                end_time, score_context, _ = scoreboard_window(self.contest_access)
             own_scores = await ContestService.inst.get_own_ioi_scores(
                 self.contest, [pro.pro_id for pro in prolist], self.acct.acct_id,
                 end_time, score_context,
+                session_id=self.virtual_session.session_id if self.virtual_session else None,
             )
         score_map: dict[int, dict] = {}
         for pro in prolist:
             pro_id = pro.pro_id
             score_map[pro_id] = {'score': own_scores.get(pro_id, 0), 'state': acct_rates.get(pro_id, {}).get('state')}
 
-        if self.contest.is_public_scoreboard or self.contest_access.is_admin:
+        if not self.virtual_session and (self.contest.is_public_scoreboard or self.contest_access.is_admin):
             show_ac_ratio = True
             for pro in prolist:
                 _, rate = await RateService.inst.get_pro_ac_rate(pro.pro_id, contest_id=self.contest.contest_id)

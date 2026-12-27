@@ -15,7 +15,7 @@ from services.prospec.communication import communication_spec
 class TestCodeService(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.chal = SimpleNamespace(
-            chal_id=123, pro_id=2, acct_id=1, contest_id=0, compiler_type=Compiler.GPP,
+            chal_id=123, pro_id=2, acct_id=1, contest_id=0, contest_session_id=None, compiler_type=Compiler.GPP,
         )
         self.acct = SimpleNamespace(acct_id=1, name='user', is_kernel=lambda: False)
         self.pro = SimpleNamespace(
@@ -139,4 +139,24 @@ class TestCodeService(unittest.IsolatedAsyncioTestCase):
         self.get_contest.assert_awaited_once_with(42)
         self.get_pro.assert_awaited_once_with(2, ProConst.PRO_STATUS_CONTEST_USER)
         self.assertIs(self.add_log.await_args.kwargs['handler'].contest, contest)
+        source.assert_called_once()
+
+    @patch('builtins.open')
+    async def test_virtual_sources_are_private_even_in_diff(self, source):
+        self.chal.contest_id = 42
+        self.chal.contest_session_id = 8
+        self.chal.acct_id = 2
+        self.get_contest.return_value = (None, SimpleNamespace(is_admin=lambda acct: True))
+        self.assertEqual(await self.get_code(require_files=True), (('Eacces', 'Permission denied'), None, None))
+        source.assert_not_called()
+
+    @patch('builtins.open', new_callable=mock_open, read_data='source')
+    async def test_virtual_owner_needs_current_contest_access(self, source):
+        self.chal.contest_id = 42
+        self.chal.contest_session_id = 8
+        contest = SimpleNamespace(can_view_virtual=lambda acct_id: acct_id == 1)
+        self.get_contest.return_value = (None, contest)
+        self.assertEqual(await self.get_code(), (None, ProType.BATCH, {'main.cpp': 'source'}))
+        contest.can_view_virtual = lambda _: False
+        self.assertEqual(await self.get_code(require_files=True), (('Eacces', 'Permission denied'), None, None))
         source.assert_called_once()

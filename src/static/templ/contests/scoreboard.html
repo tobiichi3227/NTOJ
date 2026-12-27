@@ -12,39 +12,39 @@
     background-color: #b67335;
 }
 
-td.state-0 a {
-color: #DC0000;
+.scoreboard-score-0 {
+    color: #DC0000;
 }
-td.state-1 a {
-color: #DC2000;
+.scoreboard-score-1 {
+    color: #DC2000;
 }
-td.state-2 a {
-color: #DC5800;
+.scoreboard-score-2 {
+    color: #DC5800;
 }
-td.state-3 a {
-color: #DC8400;
+.scoreboard-score-3 {
+    color: #DC8400;
 }
-td.state-4 a {
-color: #DEB000;
+.scoreboard-score-4 {
+    color: #DEB000;
 }
-td.state-5 a {
-color: #DCDC00;
+.scoreboard-score-5 {
+    color: #DCDC00;
 }
-td.state-6 a {
-color: #CADC00;
+.scoreboard-score-6 {
+    color: #CADC00;
 }
-td.state-7 a {
-color: #C0DC00;
+.scoreboard-score-7 {
+    color: #C0DC00;
 }
-td.state-8 a {
-color: #B0DC00;
+.scoreboard-score-8 {
+    color: #B0DC00;
 }
-td.state-9 a {
-color: #8DDC00;
+.scoreboard-score-9 {
+    color: #8DDC00;
 }
-td.state-10 a {
-color: #00dc00;
-font-weight: bolder;
+.scoreboard-score-10 {
+    color: #00dc00;
+    font-weight: bolder;
 }
 
 .flexible-session-time {
@@ -56,19 +56,55 @@ font-weight: bolder;
 
 <script>
     var contest_id = '{{ contest.contest_id }}';
-    var post_url = `{{ url('/be/contests/${contest_id}/scoreboard') }}`;
+    var post_url = "{{ url('/be' + contest_path + '/scoreboard') }}";
     var contest_start = new Date("{{ as_utc(contest_session.start_time).isoformat() }}");
     var contest_end = new Date("{{ as_utc(contest_session.end_time).isoformat() }}");
-    var contest_length = parseInt((contest_end - contest_start) / 1000);
-    var score_color_class_map
-        = ["state-0", "state-1", "state-2", "state-3", "state-4", "state-5", "state-6", "state-7", "state-8", "state-9", "state-10"];
+    var contest_length = Math.max(0, Math.floor((contest_end - contest_start) / 1000));
     var slider = $("#timestampSlider");
     var display_time_label = $("#displayTime");
-    var ws;
-    var timer_id = 0;
-    var is_in_specific_timestamp = false;
+    var timer_id;
+    var replay_elapsed = null;
     var scoreboard_reference_time = null;
-    var scoreboard_request_id = 0;
+    var scoreboard_request = null;
+    var scoreboard_refresh_timer = null;
+    var scoreboard_active = false;
+
+    function render_score(row, score, label, colorLevel) {
+        const colorClass = `scoreboard-score-${colorLevel}`;
+        {% if virtual_session %}
+        if (!row.is_own_attempt) return `<span class="${colorClass}">${label}</span>`;
+        return `<a class="${colorClass}" href="{{ url(f'/contests/{contest.contest_id}/virtual') }}/${row.virtual_session_id}/chal/${score.chal_id}/">${label}</a>`;
+        {% else %}
+        return `<a class="${colorClass}" href="{{ url(contest_path) }}/chal/${score.chal_id}/">${label}</a>`;
+        {% end %}
+    }
+
+    function virtual_badge(row) {
+        if (!row.is_virtual) {
+            {% if virtual_session %}
+            return '<span class="badge text-bg-secondary">Official</span>';
+            {% else %}
+            return '';
+            {% end %}
+        }
+        const badge = row.is_current_attempt ? 'text-bg-primary' : 'text-bg-secondary';
+        const label = `Virtual #${row.virtual_session_id}`;
+        {% if virtual_session %}
+        if (row.is_own_attempt && !row.is_current_attempt) {
+            return `<a class="badge ${badge}" href="{{ url(f'/contests/{contest.contest_id}/virtual') }}/${row.virtual_session_id}/scoreboard/">${label}</a>`;
+        }
+        {% end %}
+        return `<span class="badge ${badge}">${label}</span>`;
+    }
+
+    function filter_scoreboard_rows() {
+        {% if virtual_session and contest.is_public_scoreboard %}
+        const onlyMine = $('#scoreboardOnlyMine').prop('checked');
+        $('#scoreboard tbody tr').each(function() {
+            this.classList.toggle('d-none', onlyMine && this.dataset.acctId !== '{{ user.acct_id }}');
+        });
+        {% end %}
+    }
 
     /**
      * @argument secs { number }
@@ -89,9 +125,19 @@ font-weight: bolder;
                 + hh + ':' + String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
     }
 
+    function elapsed_now() {
+        return Math.floor((Date.now() - contest_start) / 1000);
+    }
+
     function timer() {
+        $('#scoreboardLive').prop('disabled', replay_elapsed === null);
+        if (replay_elapsed !== null) {
+            slider.val(replay_elapsed);
+            display_time_label.text(`Replay · ${secsToText(replay_elapsed)}`);
+            return;
+        }
         let cur_time = new Date();
-        let diff_sec_from_start = parseInt((cur_time - contest_start) / 1000);
+        let diff_sec_from_start = elapsed_now();
         if (cur_time < contest_end) {
             slider.val(diff_sec_from_start);
 
@@ -99,7 +145,7 @@ font-weight: bolder;
                 display_time_label.text(secsToText(diff_sec_from_start));
             } else {
                 let diff_sec_from_end = parseInt((contest_end - cur_time) / 1000);
-                display_time_label.text(`${secsToText(diff_sec_from_start)} / ${secsToText(diff_sec_from_end)}`);
+                display_time_label.text(`Live · ${secsToText(diff_sec_from_start)} / ${secsToText(diff_sec_from_end)}`);
             }
         } else {
             slider.val(contest_length);
@@ -184,24 +230,25 @@ font-weight: bolder;
         return p_min > q_min;
     }
 
-    // from https://www.explainthis.io/zh-hant/swe/throttle
-    function throttle(fn, delay = 500) {
-        let timer = null;
+    function queue_scoreboard_refresh(delay) {
+        clearTimeout(scoreboard_refresh_timer);
+        scoreboard_refresh_timer = setTimeout(function() {
+            scoreboard_refresh_timer = null;
+            update_scoreboard();
+        }, delay);
+    }
 
-        return (...args) => {
-            if (timer) return;
-            timer = setTimeout(() => {
-                fn(...args);
-                timer = null;
-            }, delay);
-        };
+    function select_scoreboard_time(elapsed) {
+        if (replay_elapsed === elapsed) return;
+        replay_elapsed = elapsed;
+        scoreboard_request?.abort();
+        $("#scoreboard").text("Loading…");
+        timer();
+        queue_scoreboard_refresh(elapsed === null ? 0 : 150);
     }
 
     function init() {
-        let refresh_button = $("#refresh");
-        const refresh_scoreboard = throttle((timestamp) => {
-            update_scoreboard(timestamp);
-        });
+        scoreboard_active = true;
 
         function update_connection_indicator(online) {
             $("#connectIndicator")
@@ -214,12 +261,13 @@ font-weight: bolder;
         update_connection_indicator(index.ws?.readyState === WebSocket.OPEN);
 
         index.subscribe_ws('contestnewchalsub', function(data) {
-            if (data == contest_id) {
-                refresh_scoreboard(-1);
+            if (scoreboard_active && data == contest_id && scoreboard_refresh_timer === null) {
+                queue_scoreboard_refresh(500);
             }
         }, {
             contest_id: contest_id,
             purpose: 'scoreboard',
+            {% if virtual_session %} virtual_session_id: {{ virtual_session.session_id }}, {% end %}
         });
 
         {% if contest.contest_time_mode is ContestTimeMode.FLEXIBLE %}
@@ -238,72 +286,57 @@ font-weight: bolder;
         });
         {% end %}
 
-        let cur_date = new Date();
-        slider.attr('max', contest_length);
-
-        slider.on('input', function(e) {
-
-            let sec = slider.val();
-            let cur_length = parseInt((new Date() - contest_start) / 1000);
-
-            if (sec > contest_length) {
-                slider.val(contest_length);
-                timer();
-                refresh_scoreboard(-1);
-
-            } else if (sec >= cur_length) {
-                slider.val(cur_length);
-                timer();
-                refresh_scoreboard(-1);
-
-                clearInterval(timer_id); // make sure only one timer running
-                timer_id = setInterval(timer, 1000);
-
-            } else {
-                clearInterval(timer_id); // stop timer
-
-                let start = new Date(contest_start.getTime() + Number(sec) * 1000);
-                timer();
-                refresh_scoreboard(start.toISOString());
-            }
+        slider.attr('max', contest_length).on('input', function() {
+            const elapsed = Number(this.value);
+            const latest = Math.min(elapsed_now(), contest_length);
+            const target = elapsed < latest ? elapsed : null;
+            if (replay_elapsed === target) timer();
+            else select_scoreboard_time(target);
         });
-
-        refresh_button.on('click', e => {
-            refresh_scoreboard(-1);
-        });
-
-        update_scoreboard(-1);
+        $('#scoreboardLive').on('click', () => select_scoreboard_time(null));
+        $('#refresh').on('click', () => queue_scoreboard_refresh(0));
+        $('#scoreboardOnlyMine').on('change', filter_scoreboard_rows);
         timer_id = setInterval(timer, 1000);
+        timer();
+        update_scoreboard();
     }
 
     function destroy() {
+        scoreboard_active = false;
+        clearInterval(timer_id);
+        clearTimeout(scoreboard_refresh_timer);
+        scoreboard_request?.abort();
         $(document).off('wsconnectionchange.scoreboard');
         index.unsubscribe_ws('contestnewchalsub');
     }
 
-    /**
-     * @argument timestamp { number|string }
-     */
-    function update_scoreboard(timestamp) {
-        const request_id = ++scoreboard_request_id;
-        let param = {};
-        if (timestamp != -1) {
-            param.display_time = timestamp;
-        }
+    function update_scoreboard() {
+        scoreboard_request?.abort();
+        const snapshot = replay_elapsed === null ? null : new Date(contest_start.getTime() + replay_elapsed * 1000);
+        const param = snapshot ? {display_time: snapshot.toISOString()} : {};
 
-        $.post(post_url, param, res => {
-            if (request_id !== scoreboard_request_id) return;
-            res = JSON.parse(res);
+        scoreboard_request = $.post(post_url, param, (res, _, xhr) => {
             if (res.status == 'Eacces') {
                 $("#scoreboard").html("No Scoreboard");
                 return;
             }
+            if (res.status !== 'S') {
+                $("#scoreboard").text("Unable to load scoreboard.");
+                return;
+            }
+            {% if virtual_session %}
+            const layout = xhr.getResponseHeader("X-Scoreboard-Layout");
+            if (layout !== null && layout !== "{{ scoreboard_layout }}") {
+                index.reload();
+                return;
+            }
+            {% end %}
 
             /**
              * @type { Array<Object> }
              */
             let scores = res.data;
-            scoreboard_reference_time = timestamp == -1 ? null : new Date(timestamp);
+            scoreboard_reference_time = snapshot;
             scores.sort((p, q) => {
                 if (Object.keys(p.scores).length == 0 && Object.keys(q.scores).length == 0) {
                     return 0;
@@ -336,6 +369,9 @@ font-weight: bolder;
             {% elif contest.contest_mode is ContestMode.ACM %}
                 render_icpc_style_scoreboard(scores);
             {% end %}
+            filter_scoreboard_rows();
+        }, 'json').fail((_, status) => {
+            if (status !== 'abort') $("#scoreboard").text("Unable to load scoreboard.");
         });
     }
 
@@ -348,7 +384,7 @@ font-weight: bolder;
         let pro_list = {{ [pro_id for pro_id in contest.pro_list.keys()] }};
         let each_ranks_html = '';
         let cur_rank = 0;
-        let cur_total_score = 0;
+        let cur_total_score = null;
         for (const [_, scores] of scores_data.entries()) {
             if (scores.total_score != cur_total_score) {
                 cur_total_score = scores.total_score;
@@ -369,11 +405,9 @@ font-weight: bolder;
                     let score_idx = parseInt(score.score / 10);
                     if (score_idx > 10) score_idx = 10;
                     if (score_idx < 0) score_idx = 0;
-                    let score_color_class_html = score_color_class_map[score_idx];
-
                     each_problems_score_html += `
-                    <td class="${score_color_class_html}">
-                        <p class=""><a href="{{ url('/contests/${contest_id}/chal/${score.chal_id}/') }}">${score.score}</a></p>
+                    <td>
+                        <p>${render_score(scores, score, score.score, score_idx)}</p>
                         <p class="text-muted">${score.timestamp}</p>
                     </td>
                     `;
@@ -385,12 +419,13 @@ font-weight: bolder;
             }
 
             each_ranks_html += `
-                <tr>
+                <tr data-acct-id="${scores.acct_id}">
                     <td>${cur_rank}</td>
                     <td>
-                        <a href="{{ url('/acct/${scores.acct_id}/') }}">${scores.name}</a>
+                        <a href="{{ url('/acct/${scores.acct_id}/') }}">${$('<div>').text(scores.name).html()}</a>
+                        ${virtual_badge(scores)}
                         {% if contest.contest_time_mode is ContestTimeMode.FLEXIBLE %}
-                        ${flexible_session_html(scores)}
+                        ${scores.is_virtual ? '' : flexible_session_html(scores)}
                         {% end %}
                     </td>
                     ${each_problems_score_html}
@@ -402,8 +437,8 @@ font-weight: bolder;
             `;
         }
 
-        {% set prefix_url = f"/contests/{ contest.contest_id }" %}
-        {% if contest_session.is_ended() or not contest_access.is_member %}
+        {% set prefix_url = contest_path %}
+        {% if not virtual_session and (contest_session.is_ended() or not contest_access.is_member) %}
             {% set prefix_url = "" %} <!-- Redirect to STD -->
         {% end %}
         let scoreboard_html = `
@@ -438,65 +473,41 @@ font-weight: bolder;
     function render_icpc_style_scoreboard(scores_data) {
         let pro_list = {{ [pro_id for pro_id in contest.pro_list.keys()] }};
 
-        // Calculate AC count and prepare for sorting
         scores_data.forEach(scores => {
-            scores.ac_count = Object.values(scores.scores).filter(s => s.score != 0).length;
-            scores.fail_count = Object.values(scores.scores).reduce((acc, s) => acc + s.fail_cnt, 0);
+            const results = Object.values(scores.scores);
+            const accepted = results.filter(score => score.is_ac);
+            scores.ac_count = accepted.length;
+            scores.fail_count = results.reduce((acc, score) => acc + score.fail_cnt, 0);
+            {% if virtual_session %}
+            scores.last_ac = accepted.reduce((latest, score) => {
+                const [minutes, seconds] = score.timestamp.split(':').map(Number);
+                return Math.max(latest, minutes * 60 + seconds);
+            }, 0);
+            {% else %}
+            scores.last_ac = results.length ? Math.max(...accepted.map(score => score.chal_id)) : Infinity;
+            {% end %}
         });
 
-        // Sort by: AC count (desc) -> Total Score (asc) -> Have AC: Min Challenge ID (asc) / Have nonac: Fail Count (asc)
-        scores_data.sort((p, q) => {
-            // Compare AC count (descending)
-            if (p.ac_count !== q.ac_count) {
-                return q.ac_count - p.ac_count;
-            }
-
-            // If AC count is same, compare total score (ascending)
-            if (p.total_score !== q.total_score) {
-                if (p.total_score === 0) return 1;
-                if (q.total_score === 0) return -1;
-                return p.total_score - q.total_score;
-            }
-
-            if (p.total_score === 0 && q.total_score === 0) {
-                // Both have no AC - compare fail count (ascending)
-                return p.fail_count - q.fail_count;
-            }
-
-            // If total score is same, compare the latest AC challenge ID (ascending)
-            let p_latest_chal_id = Math.max(...Object.values(p.scores).filter(s => s.score != 0).map(s => s.chal_id));
-            let q_latest_chal_id = Math.max(...Object.values(q.scores).filter(s => s.score != 0).map(s => s.chal_id));
-
-            // Handle case where there are no scores
-            p_latest_chal_id = isFinite(p_latest_chal_id) ? p_latest_chal_id : Infinity;
-            q_latest_chal_id = isFinite(q_latest_chal_id) ? q_latest_chal_id : Infinity;
-
-            return p_latest_chal_id - q_latest_chal_id;
-        });
+        // Sort by solved count, then penalty, then last AC (or failed attempts if unsolved).
+        function compare_icpc_rank(a, b) {
+            return b.ac_count - a.ac_count ||
+                a.total_score - b.total_score ||
+                (a.ac_count ? a.last_ac - b.last_ac : a.fail_count - b.fail_count);
+        }
+        scores_data.sort(compare_icpc_rank);
 
         let icpc_each_ranks_html = '';
         let icpc_cur_rank = 0;
-        let icpc_cur_ac_count = -1;
-        let icpc_cur_total_score = -1;
-        let icpc_cur_latest_chal_id = -1;
 
-        for (const [_, scores] of scores_data.entries()) {
-            // Determine if rank should change
-            let icpc_latest_chal_id = Infinity;
-            if (Object.keys(scores.scores).length > 0) {
-                icpc_latest_chal_id = Math.max(...Object.values(scores.scores)
-                    .filter(s => s.score != 0) // Filter Non-AC problem
-                    .map(s => s.chal_id) // Get latest AC chal_id
-                );
-            }
-
-            if (scores.ac_count !== icpc_cur_ac_count ||
-                scores.total_score !== icpc_cur_total_score ||
-                icpc_latest_chal_id !== icpc_cur_latest_chal_id) {
+        for (const [row_index, scores] of scores_data.entries()) {
+            const previous = scores_data[row_index - 1];
+            {% if virtual_session %}
+            if (!previous || compare_icpc_rank(previous, scores) !== 0) {
+            {% else %}
+            if (!previous || previous.ac_count !== scores.ac_count ||
+                previous.total_score !== scores.total_score || previous.last_ac !== scores.last_ac) {
+            {% end %}
                 icpc_cur_rank += 1;
-                icpc_cur_ac_count = scores.ac_count;
-                icpc_cur_total_score = scores.total_score;
-                icpc_cur_latest_chal_id = icpc_latest_chal_id;
             }
 
             let icpc_each_problems_score_html = '';
@@ -510,20 +521,20 @@ font-weight: bolder;
                 } else {
                     let score = scores.scores[pro_id];
                     // For ICPC: show fail_cnt and timestamp (if AC)
-                    if (score.score != 0) {
+                    if (score.is_ac) {
                         // Has AC
                         icpc_each_problems_score_html += `
-                        <td class="state-10">
-                            <p class=""><a href="{{ url('/contests/${contest_id}/chal/${score.chal_id}/') }}">${score.timestamp}</a></p>
+                        <td>
+                            <p>${render_score(scores, score, score.timestamp, 10)}</p>
                             <p class="text-muted">${score.fail_cnt + 1} ${(score.fail_cnt + 1) == 1 ? 'try' : 'tries'}</p>
                         </td>
                         `;
                     } else {
                         // No AC - only show fail_cnt
                         icpc_each_problems_score_html += `
-                        <td class="state-0">
+                        <td>
                             <p class="text-muted">-</p>
-                            <p><a class="" href="{{ url('/contests/${contest_id}/chal/${score.chal_id}/') }}">${score.fail_cnt} ${score.fail_cnt == 1 ? 'try' : 'tries'}</a></p>
+                            <p>${render_score(scores, score, score.fail_cnt + (score.fail_cnt == 1 ? ' try' : ' tries'), 0)}</p>
                         </td>
                         `;
                     }
@@ -531,12 +542,13 @@ font-weight: bolder;
             }
 
             icpc_each_ranks_html += `
-                <tr>
+                <tr data-acct-id="${scores.acct_id}">
                     <td>${icpc_cur_rank}</td>
                     <td>
-                        <a href="{{ url('/acct/${scores.acct_id}/') }}">${scores.name}</a>
+                        <a href="{{ url('/acct/${scores.acct_id}/') }}">${$('<div>').text(scores.name).html()}</a>
+                        ${virtual_badge(scores)}
                         {% if contest.contest_time_mode is ContestTimeMode.FLEXIBLE %}
-                        ${flexible_session_html(scores)}
+                        ${scores.is_virtual ? '' : flexible_session_html(scores)}
                         {% end %}
                     </td>
                     ${icpc_each_problems_score_html}
@@ -548,8 +560,8 @@ font-weight: bolder;
             `;
         }
 
-        {% set prefix_url = f"/contests/{ contest.contest_id }" %}
-        {% if contest_session.is_ended() or not contest_access.is_member %}
+        {% set prefix_url = contest_path %}
+        {% if not virtual_session and (contest_session.is_ended() or not contest_access.is_member) %}
             {% set prefix_url = "" %} <!-- Redirect to STD -->
         {% end %}
         let icpc_scoreboard_html = `
@@ -585,11 +597,18 @@ font-weight: bolder;
             <small>{{ contest.name }}</small>
         </h2>
         <button class="btn btn-primary" id="refresh">Refresh <span class="badge bg-danger" id="connectIndicator">Offline</span></button>
+        <button class="btn btn-outline-secondary" id="scoreboardLive" disabled>Back to Latest</button>
+        {% if virtual_session and contest.is_public_scoreboard %}
+        <label class="form-check-label ms-2">
+            <input class="form-check-input" type="checkbox" id="scoreboardOnlyMine">
+            My Results Only
+        </label>
+        {% end %}
     </div>
     <div class="mb-1 text-center">
         <label for="timestampSlider" class="form-label">
-            Display Time: <span id="displayTime">Ended</span>
-            {% if (fr := contest.freeze_scoreboard_period) != 0 %}
+            Display Time: <span id="displayTime"></span>
+            {% if not virtual_session and (fr := contest.freeze_scoreboard_period) != 0 %}
             <span>(Scoreboard will freeze at {{ fr }} minutes)</span>
             {% end %}
         </label>

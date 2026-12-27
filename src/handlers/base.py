@@ -92,6 +92,7 @@ class RequestHandler(tornado.web.RequestHandler):
         self.contest: Contest = None
         self.contest_session: ContestSession | None = None
         self.contest_access: ContestAccess | None = None
+        self.virtual_session: ContestSession | None = None
         self.base_url = base_url
 
         super().__init__(*args, **kwargs)
@@ -123,6 +124,8 @@ class RequestHandler(tornado.web.RequestHandler):
         kwargs["contest_session"] = self.contest_session
         kwargs["contest_access"] = self.contest_access
         kwargs["display_timezone"] = self.display_timezone
+        kwargs["virtual_session"] = self.virtual_session
+        kwargs["contest_path"] = self.contest_path
 
         if title is not None:
             title_header = utils.htmlgen.gen_page_title(title, config.SITE_TITLE)
@@ -131,6 +134,15 @@ class RequestHandler(tornado.web.RequestHandler):
         data = self.tpldr.load(templ + ".html").generate(**kwargs)
         self.finish(data)
 
+    @property
+    def contest_path(self) -> str:
+        if not self.contest:
+            return ""
+        path = f"/contests/{self.contest.contest_id}"
+        if self.virtual_session:
+            path += f"/virtual/{self.virtual_session.session_id}"
+        return path
+
     def refresh_contest_context(self) -> None:
         """Rebuild request-scoped contest timing and access after a mutation."""
         if self.contest is None or self.acct is None:
@@ -138,7 +150,9 @@ class RequestHandler(tornado.web.RequestHandler):
             self.contest_access = None
             return
 
-        self.contest_access = ContestAccess.resolve(self.contest, self.acct)
+        self.contest_access = ContestAccess.resolve(
+            self.contest, self.acct, virtual_session=self.virtual_session,
+        )
         self.contest_session = self.contest_access.session
 
     def len_check(
@@ -652,6 +666,15 @@ def reqenv(func):
 
         _, acct_id, _ = await UserService.inst.info_sign(self)
         _, self.acct = await UserService.inst.info_acct(acct_id)
+        if self.contest and (virtual := re.search(r"/contests/\d+/virtual/(\d+)(?:/|$)", path)):
+            if not self.contest.can_view_virtual(acct_id):
+                return self.error(("Eacces", "Permission denied"))
+            self.virtual_session = await ContestService.inst.get_virtual_session(
+                self.contest.contest_id, acct_id, int(virtual.group(1)),
+            )
+            if self.virtual_session is None:
+                return self.error(("Enoext", "Virtual attempt not found"))
+            self.set_header("Cache-Control", "private, no-store")
         self.refresh_contest_context()
 
         ret = await func(self, *args, **kwargs)

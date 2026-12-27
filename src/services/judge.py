@@ -117,6 +117,11 @@ class JudgeServerService:
 
         chal_id = res['chal_id']
         task_type = res['task']
+        challenge = self.chal_map.get(chal_id)
+        if challenge is None:
+            return
+        virtual_session_id = challenge.get('contest_session_id')
+        virtual = virtual_session_id is not None
 
         if task_type == "execute":
             result = res["testdata_result"]
@@ -133,7 +138,7 @@ class JudgeServerService:
                     result["memory"],
                     result["message"],
                     result["message_type"],
-                ),
+                ), virtual=virtual,
             )
             await self.rs.publish('chalstatesub', json.dumps({'chal_id': chal_id, **result}))
 
@@ -150,7 +155,7 @@ class JudgeServerService:
                     result["memory"],
                     result["message"],
                     result["message_type"],
-                ),
+                ), virtual=virtual,
             )
             await self.rs.publish('chalstatesub', json.dumps({'chal_id': chal_id, **result}))
 
@@ -165,9 +170,6 @@ class JudgeServerService:
             total_result["time"] = total_result["time"] // 10 ** 6
             total_result["memory"] = total_result["memory"] // 1024
 
-            challenge = self.chal_map.get(chal_id)
-            if challenge is None:
-                return
             try:
                 await ChalService.inst.update_total_result(
                     chal_id,
@@ -192,7 +194,7 @@ class JudgeServerService:
                             subtask_result["time"],
                             subtask_result["memory"],
                             decimal.Decimal(subtask_result["score"]),
-                        ),
+                        ), virtual=virtual,
                     )
 
                 for testdata_result in result["testdata_results"].values():
@@ -207,7 +209,7 @@ class JudgeServerService:
                             testdata_result["memory"],
                             testdata_result["message"],
                             MessageType(testdata_result["message_type"]),
-                        ),
+                        ), virtual=virtual,
                     )
 
             finally:
@@ -223,24 +225,33 @@ class JudgeServerService:
                     }
                 ),
             )
-            await RateService.inst.refresh_acct_rate(challenge['acct_id'])
+            if virtual_session_id is None:
+                await RateService.inst.refresh_acct_rate(challenge['acct_id'])
             await self.rs.publish('challiststatesub', chal_id)
             await self.rs.publish('chalstatesub', json.dumps({'chal_id': chal_id, **result}))
 
             pro_id = challenge['pro_id']
             contest_id = challenge['contest_id']
-            if contest_id != 0:
+            if virtual_session_id is not None:
+                scoreboard_update = await ContestScoreboardRevealService(
+                    ChalService.inst.db
+                ).build_virtual_update(contest_id, virtual_session_id, chal_id, acct_id=challenge['acct_id'])
+                await self.rs.publish(
+                    'contestnewchalsub', scoreboard_update.dumps(),
+                )
+            elif contest_id != 0:
                 await self.rs.hdel(f'contest_{contest_id}_scores', str(pro_id))
                 scoreboard_update = await ContestScoreboardRevealService(
                     ChalService.inst.db
-                ).build_update(contest_id, chal_id)
+                ).build_update(contest_id, chal_id, acct_id=challenge['acct_id'])
                 await self.rs.publish(
                     'contestnewchalsub', scoreboard_update.dumps()
                 )
 
             # NOTE: Recalculate problem rate
-            await RateService.inst.refresh_pro_ac_rate(pro_id, contest_id)
-            await RateService.inst.refresh_pro_topcoder(pro_id)
+            if virtual_session_id is None:
+                await RateService.inst.refresh_pro_ac_rate(pro_id, contest_id)
+                await RateService.inst.refresh_pro_topcoder(pro_id)
 
     async def disconnect_server(self):
         if not self.status:
@@ -383,7 +394,7 @@ class JudgeServerClusterService:
 
         return False
 
-    async def send(self, data, pro_id, contest_id) -> None:
+    async def send(self, data, pro_id, contest_id, *, contest_session_id=None) -> None:
         # priority impl
 
         if not self.is_server_online():
@@ -403,7 +414,10 @@ class JudgeServerClusterService:
 
             server = self.servers[judge_id]
             chal_id = data['chal_id']
-            server.chal_map[chal_id] = {"pro_id": pro_id, "contest_id": contest_id, "acct_id": data['acct_id']}
+            server.chal_map[chal_id] = {
+                "pro_id": pro_id, "contest_id": contest_id, "acct_id": data['acct_id'],
+                "contest_session_id": contest_session_id,
+            }
             try:
                 await server.send(data)
             except Exception:

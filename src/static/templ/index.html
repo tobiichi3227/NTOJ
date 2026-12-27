@@ -77,7 +77,17 @@
       });
 
     {% if is_in_contest %}
-        {% if contest.contest_time_mode is ContestTimeMode.FLEXIBLE %}
+        {% if virtual_session %}
+          {% if virtual_session.is_running() %}
+            const virtualEnd = new Date("{{ virtual_session.end_time.isoformat() }}");
+            const virtualTimer = setInterval(() => {
+              if (new Date() >= virtualEnd) {
+                clearInterval(virtualTimer);
+                if (confirm("Your virtual contest has ended. Reload the page?")) location.reload();
+              }
+            }, 1000);
+          {% end %}
+        {% elif contest.contest_time_mode is ContestTimeMode.FLEXIBLE %}
           {% if contest_access.is_participant and contest_session.activated and not contest_session.is_ended() %}
             var flexible_end = new Date("{{ as_utc(contest_session.end_time).isoformat() }}");
             var flexible_session_ended = false;
@@ -141,7 +151,7 @@
             }
         {% end %}
 
-        {% if contest_access.is_admin %}
+        {% if not virtual_session and contest_access.is_admin %}
           // Subscribe to admin-only new-question notifications using unified WS API
           let contest_ask_cnt = parseInt("{{ contest_ask_cnt }}");
           index.subscribe_ws('contestnewquessub', function(data) {
@@ -152,13 +162,26 @@
           }, "{{ contest.contest_id }}");
         {% elif contest_session.is_started() %}
             let contest_notification_cnt = parseInt("{{ contest_notification_cnt }}");
+            {% if virtual_session %}
+              const announcementsLink = document.getElementById('virtualAnnouncements');
+              announcementsLink.addEventListener('click', () => {
+                contest_notification_cnt = 0;
+                $("#notifyRedDot").hide();
+              });
+            {% end %}
             index.subscribe_ws('contestnewqasub', function(data) {
               // server publishes JSON string for contestnewqasub; parse it
               try {
                 let e = JSON.parse(data);
                 if (e.type == 'popup-announce') {
-                  index.show_notify_dialog(e.content, index.DIALOG_TYPE.info, e.subject);
+                  index.show_notify_dialog(e.content, index.DIALOG_TYPE.info, $('<div>').text(e.subject).html());
                 } else {
+                  {% if virtual_session %}
+                    if (location.pathname === announcementsLink.pathname) {
+                        index.reload();
+                        return;
+                    }
+                  {% end %}
                   contest_notification_cnt += 1;
                   $("#notifyRedDot").text(contest_notification_cnt);
                   $("#notifyRedDot").show();
@@ -168,6 +191,9 @@
               }
             }, JSON.stringify({
               contest_id: "{{ contest.contest_id }}",
+              {% if virtual_session %}
+                virtual_session_id: "{{ virtual_session.session_id }}",
+              {% end %}
             }));
         {% end %}
     {% end %}
@@ -264,19 +290,31 @@
       <div class="navbar-collapse collapse" id="navbarSupportedContent">
         {% if is_in_contest %}
         <ul class="navbar-nav me-auto">
-          <li class="nav-item info"><a class="nav-link" href="{{ url(f'/contests/{ contest_id }/info/') }}">Info</a></li>
+          {% if virtual_session %}
+            <li class="nav-item"><a class="nav-link" href="{{ url(f'{contest_path}/') }}">Virtual</a></li>
+          {% else %}
+            <li class="nav-item info"><a class="nav-link" href="{{ url(f'{contest_path}/info/') }}">Info</a></li>
+          {% end %}
 
           {% if contest_manage or contest_access.has(ContestPermission.VIEW_PROBLEM_SET) %}
-            <li class="nav-item proset"><a class="nav-link" href="{{ url(f'/contests/{ contest_id }/proset/') }}">ProblemSet</a></li>
+            <li class="nav-item proset"><a class="nav-link" href="{{ url(f'{contest_path}/proset/') }}">ProblemSet</a></li>
           {% end %}
           {% if contest_manage or contest_session.is_started() %}
-            <li class="nav-item chal"><a class="nav-link" href="{{ url(f'/contests/{ contest_id }/chal/') }}">Challenges</a></li>
+            <li class="nav-item chal"><a class="nav-link" href="{{ url(f'{contest_path}/chal/') }}">Challenges</a></li>
           {% end %}
           {% if contest_manage or contest_access.has(ContestPermission.VIEW_SCOREBOARD) %}
-            <li class="nav-item scoreboard"><a class="nav-link" href="{{ url(f'/contests/{ contest_id }/scoreboard/') }}">Scoreboard</a></li>
+            <li class="nav-item scoreboard"><a class="nav-link" href="{{ url(f'{contest_path}/scoreboard/') }}">Scoreboard</a></li>
           {% end %}
 
-          {% if not contest_manage %}
+          {% if virtual_session %}
+            <li class="nav-item"><a class="nav-link" href="{{ url(f'/contests/{contest_id}/virtual/') }}">My Attempts</a></li>
+            <li class="nav-item announcements">
+                <a id="virtualAnnouncements" class="nav-link position-relative" href="{{ url(f'{contest_path}/announcements/') }}">
+                    Announcements
+                    <span id="notifyRedDot" class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger" style="display: none;"></span>
+                </a>
+            </li>
+          {% elif not contest_manage %}
             <li class="nav-item qa">
                 <a class="nav-link position-relative" href="{{ url(f'/contests/{ contest_id }/qa/') }}">
                     Q & A

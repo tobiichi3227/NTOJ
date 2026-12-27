@@ -24,6 +24,7 @@ from .bulletin import BulletinTest
 from .chal import ChalDiffTest, ChalTest, ChalListTest
 from .contest import ContestTest, ContestProblemPermissionTest, FlexibleContestTimeTest
 from .open_graph import OpenGraphTest
+from .contest_virtual import VirtualContestTest
 from .proclass import ProClassTest
 from .ques import QuesTest
 from .submit import SubmitTest
@@ -213,6 +214,7 @@ class IntegratedTest(AsyncTest):
             OpenGraphTest().main,
             CustomTimezoneTest().main,
             ChalDiffTest().main,
+            VirtualContestTest().main,
         ]
         for f in s:
             r = await f()

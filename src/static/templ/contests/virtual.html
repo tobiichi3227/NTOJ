@@ -1,0 +1,65 @@
+{% set root = f'/contests/{contest.contest_id}/virtual' %}
+<h1 class="h3">{{ contest.name }} — Virtual</h1>
+{% if not virtual_session %}
+    <p class="text-body-secondary">Virtual attempts do not affect official standings.</p>
+    {% if can_start %}
+        <button id="startVirtual" class="btn btn-primary mb-3">Start Virtual</button>
+    {% end %}
+{% end %}
+<div id="virtual-error" class="alert alert-danger d-none" role="alert"></div>
+{% if sessions %}
+<div class="list-group mb-3">
+    {% for session in sessions %}
+        {% set attempt_path = f'{root}/{session.session_id}' %}
+        <div class="list-group-item d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div>
+                <a href="{{ url(attempt_path + '/') }}">Attempt #{{ session.session_id }}</a>
+                <span class="badge text-bg-secondary">{{ 'Running' if session.is_running() else 'Ended' }}</span>
+                <div class="text-body-secondary">
+                    {{ session.start_time.astimezone(display_timezone).strftime('%Y-%m-%d %H:%M:%S') }}
+                    – {{ session.end_time.astimezone(display_timezone).strftime('%Y-%m-%d %H:%M:%S') }}
+                </div>
+            </div>
+            <div class="d-flex flex-wrap gap-2">
+                {% if session.is_running() and not contest.is_admin(user) %}
+                    <a class="btn btn-outline-primary btn-sm" href="{{ url(attempt_path + '/proset/') }}">Problems</a>
+                {% end %}
+                <a class="btn btn-outline-secondary btn-sm" href="{{ url(attempt_path + '/scoreboard/') }}">Scoreboard</a>
+                <a class="btn btn-outline-secondary btn-sm" href="{{ url(attempt_path + '/chal/') }}">Challenges</a>
+                {% if session.session_id not in used_sessions %}
+                    <button class="btn btn-outline-danger btn-sm cancelVirtual" data-session="{{ session.session_id }}">Cancel</button>
+                {% end %}
+            </div>
+        </div>
+    {% end %}
+</div>
+{% elif not can_start %}
+    <p>No virtual attempts.</p>
+{% end %}
+<a href="{{ url(f'/contests/{contest.contest_id}/info/') }}">Back to official contest</a>
+<script>
+    function init() {
+        const path = "{{ url(root) }}";
+        function act(button, endpoint, action, destination) {
+            button.disabled = true;
+            $.post(endpoint, {reqtype: action}, function(raw) {
+                const result = JSON.parse(raw);
+                if (result.status === "S") {
+                    location.href = destination(result.data);
+                } else {
+                    $("#virtual-error").text(result.data).removeClass("d-none");
+                }
+            }).always(() => { button.disabled = false; });
+        }
+        $("#startVirtual").on("click", function() {
+            if (confirm("Start your virtual contest now?")) {
+                act(this, "{{ url('/be' + root) }}", "start", id => `${path}/${id}/proset/`);
+            }
+        });
+        $(".cancelVirtual").on("click", function() {
+            if (confirm("Cancel this empty attempt?")) {
+                act(this, "{{ url('/be' + root) }}/" + this.dataset.session, "cancel", () => path + "/");
+            }
+        });
+    }
+</script>

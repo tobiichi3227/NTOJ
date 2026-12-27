@@ -95,6 +95,8 @@ class SubmitHandler(RequestHandler):
             return self.error(("Ejudge", "No available judge"))
 
         reqtype = self.get_argument("reqtype")
+        if self.virtual_session and reqtype != "submit":
+            return self.error(PERMISSION_DENIED_ERROR)
         return await submit_dispatcher.dispatch(self, reqtype)
 
     async def _dispatch_to_problem_handler(self, pro_id: int):
@@ -161,5 +163,7 @@ class SubmitHandler(RequestHandler):
             return self.error(err)
         if self.contest and chal.contest_id != self.contest.contest_id:
             return self.error(("Eacces", "Permission denied"))
+        if chal.contest_session_id is not None:
+            return self.error(PERMISSION_DENIED_ERROR)
         pro_id = chal.pro_id
         return await self._dispatch_to_problem_handler(pro_id)

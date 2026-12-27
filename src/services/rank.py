@@ -72,6 +72,7 @@ class RankService:
                     INNER JOIN account ON challenge.acct_id=account.acct_id
                     INNER JOIN total_result ON challenge.chal_id=total_result.chal_id
                     WHERE challenge.pro_id=$1
+                    AND challenge.contest_id=0
                     AND total_result.state=1
                     ) temp;
                     ''',

@@ -52,9 +52,11 @@ class ContestManageRegHandler(RequestHandler):
 
         # TODO: send notify to user
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         if old_status == UserStatus.REQUESTED:
             await self.add_log(
@@ -84,9 +86,11 @@ class ContestManageRegHandler(RequestHandler):
 
         # TODO: send notify to user
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} rejected registration request from account #{acct_id}",

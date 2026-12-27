@@ -49,8 +49,17 @@ async def _challenge_view(conn, chal):
         err, contest = await ContestService.inst.get_contest(chal.contest_id)
         if err:
             return None
-        access = ContestAccess.resolve(contest, viewer)
-        if not access.can_view_challenge_update(chal.acct_id):
+        session = None
+        if chal.contest_session_id is not None:
+            if viewer.acct_id != chal.acct_id or not contest.can_view_virtual(viewer.acct_id):
+                return None
+            session = await ContestService.inst.get_virtual_session(
+                chal.contest_id, viewer.acct_id, chal.contest_session_id,
+            )
+            if session is None:
+                return None
+        access = ContestAccess.resolve(contest, viewer, virtual_session=session)
+        if session is None and not access.can_view_challenge_update(chal.acct_id):
             return None
     return viewer, pro, access
 
@@ -222,21 +231,36 @@ class ChalStateCallback(_ChallengeChannel):
     async def _apply_contest_style(self, chal, config, access, payload):
         contest = access.contest
         style = contest.pro_list.get(chal.pro_id, {}).get("challenge_style", ChallengeResultStyle.FULL)
-        personal_pretest = contest.enable_system_test and access.session.is_running(access.resolved_at)
-        contest_pretest = contest.enable_system_test and contest.configured_session().is_running(access.resolved_at)
+        virtual = chal.contest_session_id is not None
+        personal_pretest = access.hide_system_test_results
+        contest_pretest = contest.enable_system_test and (virtual or contest.configured_session().is_running(access.resolved_at))
+        historical_testdata = None
+        if virtual and personal_pretest and style in (ChallengeResultStyle.FULL, ChallengeResultStyle.STATE_COUNT):
+            err, historical_testdata = await ChalService.inst.get_testdata_results(chal.chal_id, virtual=True)
+            if err:
+                return None
+
+        def visible_testdata(testdata_id):
+            definition = config.testdatas.get(testdata_id)
+            if historical_testdata is not None:
+                result = historical_testdata.get(testdata_id)
+                return result is not None and not result.hidden_system_test(definition)
+            return definition is not None and not definition.is_system_test()
 
         if "total_result" not in payload and "id" in payload:
             if style in (ChallengeResultStyle.TOTAL_ONLY, ChallengeResultStyle.SUBTASK_ONLY):
                 return None
-            testdata = config.testdatas.get(int(payload["id"]))
-            if personal_pretest and testdata is not None and testdata.is_system_test():
+            testdata_id = int(payload["id"])
+            if personal_pretest and (historical_testdata is not None or testdata_id in config.testdatas) and not visible_testdata(testdata_id):
                 return None
             if style == ChallengeResultStyle.STATE_COUNT:
-                err, results = await ChalService.inst.get_testdata_results(chal.chal_id)
-                if err:
-                    return None
+                results = historical_testdata
+                if results is None:
+                    err, results = await ChalService.inst.get_testdata_results(chal.chal_id, virtual=virtual)
+                    if err:
+                        return None
                 if contest_pretest:
-                    results = _pretest_results(results, config.testdatas)
+                    results = {testdata_id: result for testdata_id, result in results.items() if visible_testdata(testdata_id)}
                 return {"chal_id": chal.chal_id, "state_count": Counter(result.state for result in results.values())}
             return payload
 
@@ -253,7 +277,7 @@ class ChalStateCallback(_ChallengeChannel):
         elif "testdata_results" in payload:
             results = payload["testdata_results"]
             if personal_pretest or (contest_pretest and style == ChallengeResultStyle.FULL):
-                results = _pretest_results(results, config.testdatas)
+                results = {key: result for key, result in results.items() if visible_testdata(int(key))}
             if style == ChallengeResultStyle.STATE_COUNT:
                 results = {"state_count": Counter(result["status"] for result in results.values())}
             payload["testdata_results"] = results

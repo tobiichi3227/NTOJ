@@ -69,9 +69,11 @@ class ContestRegHandler(RequestHandler):
         elif self.contest.reg_mode is RegMode.REG_APPROVAL:
             self.contest.user_list[acct_id] = {"status": UserStatus.REQUESTED}
 
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} registered for contest '{self.contest.name}'",
@@ -103,9 +105,11 @@ class ContestRegHandler(RequestHandler):
             )
 
         self.contest.user_list.pop(acct_id)
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
         return self.error(("S", "Cancel Request Successfully"))
 
     @contest_reg_dispatcher.action("unreg")
@@ -137,9 +141,11 @@ class ContestRegHandler(RequestHandler):
             )
 
         self.contest.user_list.pop(acct_id)
-        await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         await self.add_log(
             f"{self.acct.name} unregistered from contest '{self.contest.name}'",

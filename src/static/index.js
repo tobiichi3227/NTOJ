@@ -246,7 +246,8 @@ var index = new function() {
     that.init = function() {
         var j_navlist = $('#index-navlist');
         var acct_id;
-        var contest_id;
+        const contestScope = path => path.match(/\/contests\/\d+(?:\/virtual\/\d+)?(?=\/|$)/)?.[0] ?? '';
+        const initialContestScope = contestScope(location.pathname);
 
         $(document).on('click', 'a', function(e) {
             let cur_href = location.href;
@@ -263,8 +264,7 @@ var index = new function() {
             if (href.startsWith('?')) {
                 update(false);
 
-            } else if ((!cur_href.match(/contests\/\d+\//) && href.match(/contests\/\d+\//))
-                || (cur_href.match(/contests\/\d+\//) && !href.match(/contests\/\d+\//))) {
+            } else if (contestScope(new URL(cur_href).pathname) !== contestScope(location.pathname)) {
 
                 location.href = href;
             } else {
@@ -294,14 +294,11 @@ var index = new function() {
         });
 
         acct_id = $('#indexjs').attr('acct_id');
-        contest_id = $('#indexjs').attr('contest_id');
         that.base_url = $('#indexjs').attr('base_url');
         that.base_url_slash_count = that.base_url.split('/').length - 1;
 
         $(window).on('popstate', function(e) {
-            const url_contest_id = location.pathname.match(/\/contests\/(\d+)(?:\/|$)/)?.[1] ?? '0';
-
-            if (contest_id !== url_contest_id) {
+            if (initialContestScope !== contestScope(location.pathname)) {
                 location.reload();
 
                 return;

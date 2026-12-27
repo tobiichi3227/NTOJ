@@ -20,8 +20,8 @@ a {
     var pdf_url = '';
     var html_url = '';
     {% if contest %}
-        pdf_url = `{{ url(f'/contests/{ contest.contest_id }/pro/{ pro.pro_id }/cont.pdf') }}?rev={{ pdf_version }}`;
-        html_url = `{{ url(f'/contests/{ contest.contest_id }/pro/{ pro.pro_id }/cont.html') }}`
+        pdf_url = `{{ url(f'{contest_path}/pro/{ pro.pro_id }/cont.pdf') }}?rev={{ pdf_version }}`;
+        html_url = `{{ url(f'{contest_path}/pro/{ pro.pro_id }/cont.html') }}`
     {% else %}
         pdf_url = `{{ url(f'/pro/{ pro.pro_id }/cont.pdf') }}?rev={{ pdf_version }}`;
         html_url = `{{ url(f'/pro/{ pro.pro_id }/cont.html') }}`;
@@ -315,7 +315,7 @@ a {
         <h3>{{ pro.pro_id }} / {{ pro_name }}</h3>
         {% if can_submit and pro.allow_submit %}
             {% if contest and not contest_session.is_ended() %}
-                <a class="btn btn-primary btn-lg my-lg-1" href="{{ url(f'/contests/{ contest.contest_id }/submit/{ pro.pro_id }/') }}">Submit</a><br />
+                <a class="btn btn-primary btn-lg my-lg-1" href="{{ url(f'{contest_path}/submit/{pro.pro_id}/') }}">Submit</a><br />
             {% else %}
                 <a class="btn btn-primary btn-lg my-lg-1" href="{{ url(f'/submit/{ pro.pro_id }/') }}">Submit</a><br />
             {% end %}
@@ -325,8 +325,8 @@ a {
 
         <div class="my-lg-1">
             {% if contest %}
-                <a class="btn btn-success" href="{{ url(f'/contests/{ contest.contest_id }/chal/?pro_id={ pro.pro_id }&acct_id={ user.acct_id }') }}">My Status</a>
-                <a class="btn btn-secondary" href="{{ url(f'/contests/{ contest.contest_id }/chal/?pro_id={ pro.pro_id }') }}">Status</a>
+                <a class="btn btn-success" href="{{ url(f'{contest_path}/chal/?pro_id={pro.pro_id}&acct_id={user.acct_id}') }}">My Status</a>
+                <a class="btn btn-secondary" href="{{ url(f'{contest_path}/chal/?pro_id={pro.pro_id}') }}">Status</a>
             {% else %}
                 <a class="btn btn-success" href="{{ url(f'/rank/{ pro.pro_id }/') }}">&nbsp;Rank&nbsp;</a>
                 <a class="btn btn-secondary" href="{{ url(f'/chal/?pro_id={ pro.pro_id }') }}">Status</a>

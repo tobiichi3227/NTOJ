@@ -112,6 +112,9 @@ class ChalListHandler(RequestHandler):
         flt_builder.contest(self.contest.contest_id)
         flt_builder.pro_statuses(ProConst.PRO_STATUS_CONTEST_USER)
 
+        if self.virtual_session:
+            flt_builder.contest_session(self.virtual_session.session_id)
+            return [self.acct.acct_id] if query_accts is None or self.acct.acct_id in query_accts else []
         return self.contest_access.visible_challenge_accounts(query_accts)
 
 
@@ -128,6 +131,12 @@ class ChalHandler(RequestHandler):
         if err:
             return self.error(err)
 
+        session_id = self.virtual_session.session_id if self.virtual_session else None
+        if chal.contest_session_id != session_id or (
+            session_id is not None and chal.contest_id != self.contest.contest_id
+        ):
+            return self.error(("Enoext", "Challenge not found"))
+
         allow_statuses = ProConst.PRO_STATUS_NORMAL_USER
         if chal.contest_id and not self.contest:
             return self.error(("Enoext", "Contest not found"))
@@ -135,7 +144,7 @@ class ChalHandler(RequestHandler):
         elif self.contest:
             if chal.contest_id != self.contest.contest_id:
                 return self.error(("Eacces", "Permission denied"))
-            if not self.contest_access.can_view_challenge(chal.acct_id):
+            if not self.virtual_session and not self.contest_access.can_view_challenge(chal.acct_id):
                 return self.error(("Eacces", "Permission denied"))
             allow_statuses = ProConst.PRO_STATUS_CONTEST_USER
 
@@ -218,6 +227,8 @@ class ChalHandler(RequestHandler):
         if err:
             return self.error(err)
         if self.contest and chal.contest_id != self.contest.contest_id:
+            return self.error(("Eacces", "Permission denied"))
+        if chal.contest_session_id is not None:
             return self.error(("Eacces", "Permission denied"))
 
         chal.total_result.reset()

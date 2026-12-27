@@ -56,6 +56,32 @@ class TestContestService(unittest.IsolatedAsyncioTestCase):
             user_list={},
             pro_list={},
         )
+        self.fake_conn.fetchrow.return_value = {
+            "contest_mode": self.test_contest.contest_mode,
+            "reg_mode": self.test_contest.reg_mode,
+            "contest_end": self.test_contest.contest_end,
+            "is_public_scoreboard": self.test_contest.is_public_scoreboard,
+            "hide_admin": self.test_contest.hide_admin,
+            "revision": self.test_contest.revision,
+        }
+        self.fake_conn.fetchval.return_value = False
+
+    async def test_reopening_contest_with_virtual_attempts_is_atomic(self):
+        self.test_contest.contest_end += datetime.timedelta(hours=1)
+        self.fake_conn.fetchval.return_value = True
+        errors, _ = await self.service.update_contest(self.test_acct, self.test_contest, general_settings=True)
+        self.assertEqual(errors[0][0], "Etime")
+        self.assertIn("FOR UPDATE", self.fake_conn.fetchrow.await_args.args[0])
+        self.fake_conn.fetch.assert_not_awaited()
+        self.assertEqual(self.fake_rs.mock_calls, [])
+
+    async def test_stale_contest_write_does_not_touch_database_or_cache(self):
+        self.fake_conn.fetchrow.return_value["revision"] = 1
+        errors, _ = await self.service.update_contest(self.test_acct, self.test_contest)
+        self.assertEqual(errors[0][0], "Econf")
+        self.fake_conn.fetch.assert_not_awaited()
+        self.fake_conn.execute.assert_not_awaited()
+        self.assertEqual(self.fake_rs.mock_calls, [])
 
     async def test_flexible_update_refreshes_sessions_and_invalidates_cache(self):
         self.test_contest.contest_time_mode = ContestTimeMode.FLEXIBLE
@@ -349,10 +375,8 @@ class TestContestService(unittest.IsolatedAsyncioTestCase):
         )
 
         # Assert
-        self.fake_rs.hset.assert_called_once()
-        call_args = self.fake_rs.hset.call_args
-        self.assertEqual(call_args[0][0], 'contest')
-        self.assertEqual(call_args[0][1], str(self.test_contest.contest_id))
+        self.fake_rs.hset.assert_not_awaited()
+        self.fake_rs.hdel.assert_awaited_once_with('contest', str(self.test_contest.contest_id))
 
 
 class TestContestUserStatusValidation(unittest.IsolatedAsyncioTestCase):

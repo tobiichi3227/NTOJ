@@ -135,6 +135,16 @@ class TestdataResult:
     memory: int
     message: str
     message_type: MessageType
+    system_test: bool | None = None
+    subtask_ids: list[int] | None = None
+
+    def hidden_system_test(self, config) -> bool:
+        if self.system_test is not None:
+            return self.system_test
+        if config is not None:
+            return config.is_system_test()
+        # Missing definitions from older Virtual results cannot identify a skipped pretest.
+        return self.state == ChalConst.STATE_SKIPPED
 
     def reset(self):
         self.state = ChalConst.STATE_NOTSTARTED
@@ -211,6 +221,7 @@ class Challenge:
     total_result: TotalResult | None
     subtask_results: dict[int, SubtaskResult] | None
     testdata_results: dict[int, TestdataResult] | None
+    contest_session_id: int | None = None
 
 @dataclass
 class ChalSearchingParam:
@@ -252,6 +263,7 @@ class ChalSearchingParam:
     compiler: int | Compiler
     allow_pro_statuses: Sequence[int] | None
     contest: int = 0
+    contest_session_id: int | None = None
 
     def get_sql_query_str(self):
         """
@@ -284,6 +296,11 @@ class ChalSearchingParam:
             query.append(f' AND "challenge"."contest_id"={self.contest} ')
         else:
             query.append(' AND "challenge"."contest_id"=0 ')
+
+        if self.contest_session_id is None:
+            query.append(' AND "challenge"."contest_session_id" IS NULL ')
+        else:
+            query.append(f' AND "challenge"."contest_session_id"={int(self.contest_session_id)} ')
 
         if not self.allow_pro_statuses:
             query.append(f' AND "problem"."status" IN ({",".join(map(str, (ProConst.PRO_STATUS_NORMAL_USER,)))}) ')
@@ -353,6 +370,10 @@ class ChalSearchingParamBuilder:
             self.param.contest = contest
         return self
 
+    def contest_session(self, session_id: int):
+        self.param.contest_session_id = session_id
+        return self
+
     def pro_statuses(self, pro_statuses: Sequence[int]):
         """
         Sets the allowed problem statuses for filtering.
@@ -382,7 +403,7 @@ class ChalService:
 
         ChalService.inst = self
 
-    async def add_chal(self, pro_id: int, acct_id: int, contest_id: int, compiler_type: Compiler, code: str | dict[str, str], problem_type: int) -> tuple[None, int] | ErrorType:
+    async def add_chal(self, pro_id: int, acct_id: int, contest_id: int, compiler_type: Compiler, code: str | dict[str, str], problem_type: int, *, contest_session_id: int | None = None) -> tuple[None, int] | ErrorType:
         """
         Add a new challenge entry and save the submitted source code.
 
@@ -414,7 +435,7 @@ class ChalService:
             return ('Enotsupport', 'Problem type not yet supported'), None
         return await spec.add_chal(
             self.db, self.rs, pro_id, acct_id, contest_id,
-            compiler_type, code, pro.config
+            compiler_type, code, pro.config, contest_session_id=contest_session_id,
         )
 
     async def reset_chal(self, chal_id: int) -> tuple[None, None] | ErrorType:
@@ -462,7 +483,7 @@ class ChalService:
 
         return None, None
 
-    async def get_subtask_results(self, chal_id: int) -> tuple[None | tuple[str, str], dict[int, SubtaskResult] | None]:
+    async def get_subtask_results(self, chal_id: int, *, virtual=False) -> tuple[None | tuple[str, str], dict[int, SubtaskResult] | None]:
         """
         Retrieve detailed subtask results of a challenge.
 
@@ -475,15 +496,16 @@ class ChalService:
                 On failure, (error_code, None).
         """
         chal_id = int(chal_id)
+        table = "virtual_subtask_result" if virtual else "subtask_result"
         try:
             async with self.db.acquire() as con:
                 result = await con.fetch(
-                    '''
-                        SELECT subtask_result.subtask_id, state, time, memory,
-                        ROUND(subtask_result.rate, problem.rate_precision)
-                        FROM subtask_result
+                    f'''
+                        SELECT r.subtask_id, state, time, memory,
+                        ROUND(r.rate, problem.rate_precision)
+                        FROM {table} r
                         INNER JOIN problem
-                        ON subtask_result.pro_id = problem.pro_id
+                        ON r.pro_id = problem.pro_id
                         WHERE "chal_id" = $1 ORDER BY "subtask_id" ASC;
                     ''',
                     chal_id,
@@ -498,7 +520,7 @@ class ChalService:
 
         return None, subtask_results
 
-    async def get_testdata_results(self, chal_id: int) -> tuple[None | tuple[str, str], dict[int, TestdataResult] | None]:
+    async def get_testdata_results(self, chal_id: int, *, virtual=False) -> tuple[None | tuple[str, str], dict[int, TestdataResult] | None]:
         """
         Retrieve detailed testdata results of a challenge.
 
@@ -511,12 +533,14 @@ class ChalService:
                 On failure, (error_code, None).
         """
         chal_id = int(chal_id)
+        table = "virtual_testdata_result" if virtual else "testdata_result"
+        metadata = ", system_test, subtask_ids" if virtual else ""
         try:
             async with self.db.acquire() as con:
                 result = await con.fetch(
-                    '''
-                        SELECT id, state, time, memory, message, message_type
-                        FROM testdata_result WHERE chal_id = $1 ORDER BY id;
+                    f'''
+                        SELECT id, state, time, memory, message, message_type{metadata}
+                        FROM {table} WHERE chal_id = $1 ORDER BY id;
                     ''',
                     chal_id
                 )
@@ -525,8 +549,10 @@ class ChalService:
             return ('Eunk', 'Unknown error'), None
 
         testdata_results: dict[int, TestdataResult] = {}
-        for testdata_id, state, time, memory, message, message_type in result:
-            testdata_results[testdata_id] = TestdataResult(testdata_id, state, time, memory, message, MessageType(message_type))
+        for testdata_id, state, time, memory, message, message_type, *metadata_values in result:
+            testdata_results[testdata_id] = TestdataResult(
+                testdata_id, state, time, memory, message, MessageType(message_type), *metadata_values,
+            )
 
         return None, testdata_results
 
@@ -551,7 +577,8 @@ class ChalService:
                 result = await con.fetch(
                     '''
                         SELECT "challenge"."pro_id", "challenge"."acct_id",
-                        "challenge"."timestamp", "challenge"."compiler_type", "challenge"."contest_id", "account"."name" AS "acct_name"
+                        "challenge"."timestamp", "challenge"."compiler_type", "challenge"."contest_id",
+                        "challenge"."contest_session_id", "account"."name" AS "acct_name"
                         FROM "challenge"
                         INNER JOIN "account"
                         ON "challenge"."acct_id" = "account"."acct_id"
@@ -579,12 +606,14 @@ class ChalService:
         testdata_results = None
         total_results = None
         if with_result:
-            _, subtask_results = await self.get_subtask_results(chal_id)
-            _, testdata_results = await self.get_testdata_results(chal_id)
+            virtual = result['contest_session_id'] is not None
+            _, subtask_results = await self.get_subtask_results(chal_id, virtual=virtual)
+            _, testdata_results = await self.get_testdata_results(chal_id, virtual=virtual)
             _, total_results = await self.get_total_result(chal_id)
 
         return None, Challenge(chal_id, pro_id, acct_id, contest_id, acct_name, compiler_type,
-                               timestamp, total_results, subtask_results, testdata_results)
+                               timestamp, total_results, subtask_results, testdata_results,
+                               contest_session_id=result['contest_session_id'])
 
     async def emit_chal(self, chal_id: int, pro_config: ProblemConfig, compiler_type: Compiler, priority: int, problem_type: int, skip_nonac: bool=False, include_system_test: bool=True) -> tuple[None, None] | ErrorType:
         """
@@ -612,8 +641,10 @@ class ChalService:
         async with self.db.acquire() as con:
             result = await con.fetch(
                 '''
-                    SELECT "acct_id", "pro_id", "contest_id" FROM "challenge"
-                    WHERE "chal_id" = $1;
+                    SELECT ch.acct_id, ch.pro_id, ch.contest_id, ch.contest_session_id, c.enable_system_test
+                    FROM challenge ch
+                    LEFT JOIN contest c ON c.contest_id = ch.contest_id AND ch.contest_session_id IS NOT NULL
+                    WHERE ch.chal_id = $1;
                 ''',
                 chal_id,
             )
@@ -622,6 +653,11 @@ class ChalService:
         result = result[0]
 
         acct_id, pro_id, contest_id = int(result['acct_id']), int(result['pro_id']), int(result['contest_id'])
+        if result['contest_session_id'] is not None:
+            if priority >= ChalConst.CONTEST_REJUDGE_PRI:
+                return ('Eacces', 'Virtual challenges cannot be rejudged'), None
+            if result['enable_system_test']:
+                include_system_test = False
 
         try:
             spec = get_problem_spec(problem_type)
@@ -629,7 +665,8 @@ class ChalService:
             return ('Enotsupport', 'Problem type not yet supported'), None
         return await spec.emit_chal(
             self.db, self.rs, chal_id, pro_id, acct_id, contest_id,
-            compiler_type, pro_config, priority, skip_nonac, include_system_test
+            compiler_type, pro_config, priority, skip_nonac, include_system_test,
+            contest_session_id=result['contest_session_id'],
         )
 
     async def list_chal(self, off: int, num: int, flt: ChalSearchingParam) -> tuple[None | tuple[str, str], list[Challenge] | None]:
@@ -655,7 +692,8 @@ class ChalService:
                         SELECT "challenge"."chal_id", "challenge"."pro_id", "challenge"."acct_id", "challenge"."contest_id",
                         "challenge"."compiler_type", "challenge"."timestamp", "account"."name" AS "acct_name",
                         "total_result"."state", "total_result"."time", "total_result"."memory",
-                        ROUND("total_result"."rate", problem.rate_precision), "total_result"."message", "total_result"."message_type"
+                        ROUND("total_result"."rate", problem.rate_precision), "total_result"."message", "total_result"."message_type",
+                        "challenge"."contest_session_id"
                         FROM "challenge"
                         INNER JOIN "account"
                         ON "challenge"."acct_id" = "account"."acct_id"
@@ -672,10 +710,11 @@ class ChalService:
             return ('Eunk', 'Unknown error'), None
 
         challist: list[Challenge] = []
-        for chal_id, pro_id, acct_id, contest_id, compiler_type, timestamp, acct_name, state, time, memory, rate, message, message_type in result:
+        for chal_id, pro_id, acct_id, contest_id, compiler_type, timestamp, acct_name, state, time, memory, rate, message, message_type, session_id in result:
             challist.append(Challenge(chal_id, pro_id, acct_id, contest_id, acct_name,
                                       compiler_type, timestamp, subtask_results=None, testdata_results=None,
-                                      total_result=TotalResult(state, time, memory, rate, message, message_type)))
+                                      total_result=TotalResult(state, time, memory, rate, message, message_type),
+                                      contest_session_id=session_id))
         return None, challist
 
     async def get_total_result(self, chal_id: int) -> tuple[None, TotalResult] | tuple[tuple[str, str], None]:
@@ -726,12 +765,15 @@ class ChalService:
         return None, TotalResult(result['state'], result['time'], result['memory'], result['rate'], result['message'], result['message_type'])
 
 
-    async def check_acct_pro_state(self, acct_id: int, pro_id: int) -> tuple[None | tuple[str, str], int | None]:
+    async def check_acct_pro_state(
+        self, acct_id: int, pro_id: int, *, include_virtual_pretests: bool = True,
+    ) -> tuple[None | tuple[str, str], int | None]:
         """Check the best challenge state of a user on a specific problem.
 
         Args:
             acct_id: User ID
             pro_id: Problem ID
+            include_virtual_pretests: Whether Virtual verdicts without a recorded full test count.
 
         Returns:
             tuple: (err, state) where err is None on success, and state is the best challenge state or None if no challenge exists.
@@ -740,16 +782,15 @@ class ChalService:
             async with self.db.acquire() as con:
                 result = await con.fetchrow(
                     '''
-                        SELECT MIN("total_result"."state") AS "state"
-                        FROM "challenge"
-                        INNER JOIN "total_result"
-                        ON "challenge"."chal_id" = "total_result"."chal_id"
-                        AND "challenge"."acct_id" = $1
-                        INNER JOIN "problem"
-                        ON "challenge"."pro_id" = $2;
+                        SELECT MIN(tr.state) AS state
+                        FROM challenge ch
+                        JOIN total_result tr USING (chal_id)
+                        WHERE ch.acct_id = $1 AND ch.pro_id = $2
+                          AND ($3::boolean OR ch.contest_session_id IS NULL OR ch.virtual_full_test)
                     ''',
                     acct_id,
-                    pro_id
+                    pro_id,
+                    include_virtual_pretests,
                 )
         except Exception as e:
             logger.error(f"Error checking account {acct_id} problem {pro_id} state: {e}", exc_info=True)
@@ -796,12 +837,13 @@ class ChalService:
         total_chal = result[0]['count']
         return None, total_chal
 
-    async def update_testdata_result(self, chal_id: int, testdata_result: TestdataResult, *, con=None) -> tuple[None, None]:
+    async def update_testdata_result(self, chal_id: int, testdata_result: TestdataResult, *, con=None, virtual=False) -> tuple[None, None]:
         chal_id = int(chal_id)
+        table = "virtual_testdata_result" if virtual else "testdata_result"
         async with self.result_connection(con) as con:
             await con.execute(
-                '''
-                    UPDATE "testdata_result"
+                f'''
+                    UPDATE {table}
                     SET "state" = $1, "time" = $2, "memory" = $3, "message" = $4, "message_type" = $5
                     WHERE "chal_id" = $6 AND "id" = $7;
                 ''',
@@ -816,12 +858,13 @@ class ChalService:
 
         return None, None
 
-    async def update_subtask_result(self, chal_id: int, subtask_result: SubtaskResult, *, con=None) -> tuple[None, None]:
+    async def update_subtask_result(self, chal_id: int, subtask_result: SubtaskResult, *, con=None, virtual=False) -> tuple[None, None]:
         chal_id = int(chal_id)
+        table = "virtual_subtask_result" if virtual else "subtask_result"
         async with self.result_connection(con) as con:
             await con.execute(
-                '''
-                    UPDATE "subtask_result"
+                f'''
+                    UPDATE {table}
                     SET "state" = $1, "time" = $2, "memory" = $3, "rate" = $4
                     WHERE "chal_id" = $5 AND "subtask_id" = $6;
                 ''',

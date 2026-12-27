@@ -562,8 +562,8 @@ class ProService:
             Tuple[None, None]: Always returns (None, None) on success.
 
         Side Effects:
-            - All existing `Challenge` records associated with this problem will be reset to
-            the `NotStart` state, due to test configuration changes.
+            - Ordinary and official challenges are reset to `NotStart`.
+              Virtual challenges retain their original results.
             - Related Redis cache (`rate`, `pro_rate`) will be invalidated.
         """
         from services.prospec.registry import get_problem_spec
@@ -638,7 +638,10 @@ class ProService:
                         insert_testdatas_values,
                     )
 
-                    res = await con.fetch("SELECT chal_id FROM challenge WHERE pro_id=$1;", pro_id)
+                    res = await con.fetch(
+                        "SELECT chal_id FROM challenge WHERE pro_id = $1 AND contest_session_id IS NULL",
+                        pro_id,
+                    )
 
                     insert_testdata_values = []
                     for testdata_id in config.testdatas:

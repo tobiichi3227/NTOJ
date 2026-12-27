@@ -11,6 +11,7 @@ from services.contest_scoreboard import (
     ContestScoreboardUpdate,
     scoreboard_window,
 )
+from services.contest_session import ContestScoreboardContext, ContestSession
 from services.contests import (
     ContestService,
     ContestTimeMode,
@@ -23,8 +24,10 @@ from utils.timezone import as_utc, browser_timezone, parse_datetime
 @dataclass(slots=True)
 class _ContestScoreboardConnectionState:
     contest_id: int | None = None
+    virtual_session_id: int | None = None
     is_scoreboard: bool = False
     forward_updates: bool = True
+    virtual_acct_id: int | None = None
     viewer_relative: bool = False
     session_start: datetime.datetime | None = None
     session_end: datetime.datetime | None = None
@@ -100,6 +103,10 @@ class ContestScoreboardCallback:
             state.contest_id,
             after_elapsed,
             state.session_end - state.session_start,
+            **(
+                {"replay": True, "virtual_acct_id": state.virtual_acct_id, "viewer_acct_id": conn.acct_id}
+                if state.virtual_session_id is not None else {}
+            ),
         )
         if self.conn_state.get(conn) is state and state.generation == generation:
             self._arm_elapsed(conn, state, next_elapsed)
@@ -114,12 +121,19 @@ class ContestScoreboardCallback:
     ):
         try:
             await asyncio.sleep(delay)
-            if (
-                self.conn_state.get(conn) is not state
-                or state.generation != generation
-            ):
+            if self.conn_state.get(conn) is not state or state.generation != generation:
                 return
-
+            if state.virtual_session_id is not None:
+                contest, _ = await self._virtual_view(conn, state)
+                if self.conn_state.get(conn) is not state or state.generation != generation:
+                    return
+                if contest is None:
+                    self._cancel_timer(state)
+                    return
+                if self._update_replay_scope(conn, state, contest):
+                    # The elapsed time was selected under different visibility.
+                    await self._schedule_next(conn, state)
+                    return
             state.timer_task = None
             state.scheduled_elapsed = None
             await self._send_refresh(conn, state.contest_id)
@@ -130,37 +144,61 @@ class ContestScoreboardCallback:
         except Exception:
             await self.unregister(conn)
 
-    async def _configure_scoreboard(self, conn, state):
+    async def _virtual_view(self, conn, state):
+        service = ContestService.inst
+        err, contest = await service.get_contest(state.contest_id)
+        if (
+            err or contest is None or not contest.can_view_virtual(conn.acct_id)
+            or not contest.configured_session().is_ended(self._now())
+        ):
+            return None, None
+        session = await service.get_virtual_session(state.contest_id, conn.acct_id, state.virtual_session_id)
+        return (contest, session) if session is not None else (None, None)
+
+    def _update_replay_scope(self, conn, state, contest):
+        acct_id = None if contest.is_public_scoreboard else conn.acct_id
+        if state.virtual_acct_id == acct_id:
+            return False
         self._cancel_timer(state)
-        state.forward_updates = True
-        state.viewer_relative = False
-        state.session_start = None
-        state.session_end = None
+        state.virtual_acct_id = acct_id
+        return True
+
+    async def _configure_scoreboard(self, conn, state):
+        if state.virtual_session_id is not None:
+            contest, session = await self._virtual_view(conn, state)
+            state.forward_updates = session is not None
+            if session is None:
+                return
+            if state.is_scoreboard:
+                self._update_replay_scope(conn, state, contest)
+                state.viewer_relative = session.is_running(self._now())
+                state.session_start = session.start_time
+                state.session_end = session.end_time
+                await self._schedule_next(conn, state)
+            return
+
         err, contest = await ContestService.inst.get_contest(state.contest_id)
         if err or contest is None:
-            state.forward_updates = False
             return
-
         now = self._now()
-        if contest.contest_time_mode is not ContestTimeMode.FLEXIBLE:
-            return
-        if contest.is_admin(acct_id=conn.acct_id):
-            return
-        if contest.configured_session().is_ended(now):
-            return
-
-        options = contest.user_list.get(conn.acct_id)
         if (
-            options is None
-            or options["status"] is not UserStatus.APPROVED
-            or options.get("session_start") is None
+            contest.contest_time_mode is not ContestTimeMode.FLEXIBLE
+            or contest.is_admin(acct_id=conn.acct_id)
+            or contest.configured_session().is_ended(now)
         ):
-            state.forward_updates = False
+            state.forward_updates = True
             return
 
+        if not contest.member_is_status(conn.acct_id, UserStatus.APPROVED):
+            return
+        session = ContestSession.for_account(contest, conn.acct_id)
+        if not session.activated:
+            return
+
+        state.forward_updates = True
         state.viewer_relative = True
-        state.session_start = as_utc(options["session_start"])
-        state.session_end = as_utc(options["session_end"])
+        state.session_start = session.start_time
+        state.session_end = session.end_time
         await self._schedule_next(conn, state)
 
     async def message(self, conn, data):
@@ -171,6 +209,47 @@ class ContestScoreboardCallback:
 
             update = ContestScoreboardUpdate.loads(data)
             if update.contest_id != state.contest_id:
+                return None
+            if update.visibility_changed:
+                if state.virtual_session_id is None or not state.is_scoreboard:
+                    return None
+                was_allowed = state.forward_updates
+                self._cancel_timer(state)
+                await self._configure_scoreboard(conn, state)
+                if self.conn_state.get(conn) is state and (was_allowed or state.forward_updates):
+                    # A refresh carries no scores. The HTTP check also clears the board for revoked viewers.
+                    return str(update.contest_id)
+                return None
+            if state.virtual_session_id is not None:
+                if not state.forward_updates:
+                    return None
+                if not state.is_scoreboard and state.virtual_session_id != update.virtual_session_id:
+                    return None
+                contest, _ = await self._virtual_view(conn, state)
+                if self.conn_state.get(conn) is not state:
+                    return None
+                if contest is None:
+                    self._cancel_timer(state)
+                    return None
+                if state.is_scoreboard and self._update_replay_scope(conn, state, contest):
+                    await self._schedule_next(conn, state)
+                    if self.conn_state.get(conn) is not state:
+                        return None
+                if state.virtual_session_id == update.virtual_session_id:
+                    return str(update.contest_id)
+                if state.virtual_acct_id is not None and update.acct_id != state.virtual_acct_id:
+                    return None
+                if contest.hide_admin and update.acct_id is not None and contest.is_admin(acct_id=update.acct_id):
+                    if update.virtual_session_id is None or update.acct_id != conn.acct_id:
+                        return None
+                if update.elapsed is None:
+                    return None
+                if update.elapsed <= self._viewer_elapsed(state):
+                    return str(update.contest_id)
+                if state.viewer_relative:
+                    self._arm_elapsed(conn, state, update.elapsed)
+                return None
+            if update.virtual_session_id is not None:
                 return None
             if not state.is_scoreboard:
                 return str(update.contest_id)
@@ -201,26 +280,39 @@ class ContestScoreboardCallback:
                     return True
 
                 if isinstance(msg_data, dict):
-                    contest_id = int(msg_data["contest_id"])
-                    purpose = msg_data.get("purpose")
+                    parsed = msg_data
                 else:
                     try:
                         parsed = json.loads(msg_data)
                     except (TypeError, json.JSONDecodeError):
                         parsed = msg_data
-                    if isinstance(parsed, dict):
-                        contest_id = int(parsed["contest_id"])
-                        purpose = parsed.get("purpose")
-                    else:
-                        contest_id = int(parsed)
-                        purpose = None
-
-                state.contest_id = contest_id
-                state.is_scoreboard = purpose == "scoreboard"
-                if state.is_scoreboard:
+                if isinstance(parsed, dict):
+                    contest_id = int(parsed["contest_id"])
+                    purpose = parsed.get("purpose")
+                    virtual_session_id = parsed.get("virtual_session_id")
+                    if virtual_session_id is not None:
+                        virtual_session_id = int(virtual_session_id)
+                else:
+                    contest_id = int(parsed)
+                    purpose = None
+                    virtual_session_id = None
+                await self.unregister(conn)
+                state = self.conn_state[conn] = _ContestScoreboardConnectionState(
+                    contest_id=contest_id,
+                    virtual_session_id=virtual_session_id,
+                    is_scoreboard=purpose == "scoreboard",
+                    forward_updates=False,
+                )
+                if state.is_scoreboard or virtual_session_id is not None:
                     await self._configure_scoreboard(conn, state)
-                    if state.forward_updates:
+                    if (
+                        self.conn_state.get(conn) is state and state.is_scoreboard
+                        and (state.forward_updates or state.virtual_session_id is not None)
+                    ):
+                        # Refresh even if a Virtual board lost access while disconnected.
                         await self._send_refresh(conn, contest_id)
+                else:
+                    state.forward_updates = True
                 return True
             except Exception:
                 return True
@@ -251,11 +343,96 @@ class _JsonDatetimeEncoder(json.JSONEncoder):
 
 
 class ContestScoreboardHandler(RequestHandler):
+    def _layout(self):
+        return f"{int(self.contest.contest_mode)}:" + ",".join(map(str, self.contest.pro_list))
+
+    @staticmethod
+    def _account_score(acct_id, name, start_time, problem_scores, *, virtual_session_id=None):
+        score_id = acct_id if virtual_session_id is None else virtual_session_id
+        scores = {}
+        for pro_id, pro_scores in problem_scores.items():
+            score = pro_scores.get(score_id)
+            if score is None or start_time is None:
+                continue
+            scores[pro_id] = {
+                'pro_id': pro_id, 'chal_id': score['chal_id'],
+                'timestamp': as_utc(score['timestamp']) - as_utc(start_time),
+                'score': score['score'], 'fail_cnt': score['fail_cnt'],
+            }
+            if 'is_ac' in score:
+                scores[pro_id]['is_ac'] = score['is_ac']
+        return {
+            'acct_id': acct_id, 'name': name, 'scores': scores,
+            'total_score': sum(p['score'] for p in scores.values()),
+        }
+
+    async def _virtual_scores(self, display_time):
+        session = self.virtual_session
+        end_time = min(display_time, self.contest_access.resolved_at, session.end_time)
+        elapsed = max(end_time - session.start_time, datetime.timedelta())
+        public = self.contest.is_public_scoreboard
+        virtual_acct_id = None if public else self.acct.acct_id
+        virtual_context = ContestScoreboardContext.virtual(elapsed, virtual_acct_id)
+        official_accounts = (
+            self.contest.user_list.items() if public
+            else [(self.acct.acct_id, self.contest.user_list.get(self.acct.acct_id))]
+        )
+        official_sessions = [
+            ContestSession.for_account(self.contest, acct_id)
+            for acct_id, options in official_accounts
+            if options and (options["status"] is UserStatus.APPROVED
+                            or (not self.contest.hide_admin and options["status"] is UserStatus.ADMIN))
+        ]
+        official_sessions = [session for session in official_sessions if session.activated]
+        replay_context = ContestScoreboardContext.official(elapsed, acct_id=virtual_acct_id)
+        virtual_scores, replay_scores = {}, {}
+        for pro_id in self.contest.pro_list:
+            virtual_scores[pro_id] = await ContestService.inst.get_problem_scores(
+                self.contest, pro_id, self.contest_access.resolved_at, virtual_context, False,
+            )
+            if official_sessions:
+                replay_scores[pro_id] = await ContestService.inst.get_problem_scores(
+                    self.contest, pro_id, self.contest.contest_end, replay_context, False,
+                )
+        scores = []
+        for official in official_sessions:
+            _, acct = await UserService.inst.info_acct(official.acct_id)
+            row = self._account_score(acct.acct_id, acct.name, official.start_time, replay_scores)
+            if self.contest.contest_time_mode is ContestTimeMode.FLEXIBLE:
+                row.update(flexible_start=official.start_time, flexible_end=official.end_time)
+            scores.append(row)
+        names = {row['acct_id']: row['name'] for row in scores}
+        names[self.acct.acct_id] = self.acct.name
+        attempts = await ContestService.inst.list_virtual_sessions(self.contest.contest_id, virtual_acct_id)
+        for attempt in attempts:
+            own_attempt = attempt.acct_id == self.acct.acct_id
+            if not own_attempt:
+                if self.contest.hide_admin and self.contest.is_admin(acct_id=attempt.acct_id):
+                    continue
+                if not any(attempt.session_id in by_session for by_session in virtual_scores.values()):
+                    continue
+            if attempt.acct_id not in names:
+                _, acct = await UserService.inst.info_acct(attempt.acct_id)
+                names[attempt.acct_id] = acct.name
+            row = self._account_score(
+                attempt.acct_id, names[attempt.acct_id], attempt.start_time, virtual_scores,
+                virtual_session_id=attempt.session_id,
+            )
+            row.update(
+                is_virtual=True,
+                virtual_session_id=attempt.session_id,
+                is_own_attempt=own_attempt,
+                is_current_attempt=attempt.session_id == session.session_id,
+            )
+            scores.append(row)
+        return scores
+
     @reqenv
     async def get(self):
         await self.render(
             'contests/scoreboard', f"{self.contest.name} - Scoreboard", contest=self.contest,
             scoreboard_timezone=browser_timezone(self.display_timezone),
+            scoreboard_layout=self._layout(),
         )
 
     @reqenv
@@ -267,6 +444,10 @@ class ContestScoreboardHandler(RequestHandler):
             display_time = parse_datetime(self.get_argument('display_time', ''))
         except ValueError:
             display_time = None
+        if self.virtual_session:
+            end_time = display_time if display_time is not None else self.virtual_session.end_time
+            self.set_header("X-Scoreboard-Layout", self._layout())
+            return self.error(('S', await self._virtual_scores(end_time)), encoder=_JsonDatetimeEncoder)
         end_time, score_context, cacheable = scoreboard_window(self.contest_access, display_time)
 
         acct_list = []
@@ -300,30 +481,7 @@ class ContestScoreboardHandler(RequestHandler):
                 score_start_time = account_options.get("session_start")
             else:
                 score_start_time = self.contest.contest_start
-            total_score = 0
-            scores = {}
-            for pro_id, pro_scores in s.items():
-                if acct_id not in pro_scores:
-                    continue
-
-                p = pro_scores[acct_id]
-                if score_start_time is None:
-                    continue
-                scores[pro_id] = {
-                    'pro_id': pro_id,
-                    'chal_id': p['chal_id'],
-                    'timestamp': as_utc(p['timestamp']) - as_utc(score_start_time),
-                    'score': p['score'],
-                    'fail_cnt': p['fail_cnt']
-                }
-                total_score += p['score']
-
-            account_score = {
-                'acct_id': acct_id,
-                'name': acct.name,
-                'scores': scores,
-                'total_score': total_score
-            }
+            account_score = self._account_score(acct_id, acct.name, score_start_time, s)
             if self.contest.contest_time_mode is ContestTimeMode.FLEXIBLE:
                 account_score.update({
                     'flexible_start': account_options.get('session_start'),

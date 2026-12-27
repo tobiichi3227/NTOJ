@@ -101,7 +101,10 @@ input {
             document.title = `(${ chalsub_count > 9 ? '9+' : chalsub_count }) ${ title }`;
         }
         {% if contest %}
-            index.subscribe_ws('contestnewchalsub', show_new_challenge, '{{ contest.contest_id }}');
+            index.subscribe_ws('contestnewchalsub', show_new_challenge, {
+                contest_id: {{ contest.contest_id }},
+                {% if virtual_session %} virtual_session_id: {{ virtual_session.session_id }}, {% end %}
+            });
         {% else %}
             index.subscribe_ws('challist_sub', show_new_challenge);
         {% end %}
@@ -234,8 +237,8 @@ input {
                             <td><a href="{{ url(f'/chal/{ chal.chal_id }/') }}">{{ chal.chal_id }}</a></td>
                             <td><a href="{{ url(f'/pro/{ chal.pro_id }/') }}">{{ chal.pro_id }}</a></td>
                         {% else %}
-                            <td><a href="{{ url(f'/contests/{ chal.contest_id }/chal/{ chal.chal_id }/') }}">{{ chal.chal_id }}</a></td>
-                            <td><a href="{{ url(f'/contests/{ chal.contest_id }/pro/{ chal.pro_id }/') }}">{{ prefixes.get(chal.pro_id, "") }}{{ chal.pro_id }}</a></td>
+                            <td><a href="{{ url(f'{contest_path}/chal/{ chal.chal_id }/') }}">{{ chal.chal_id }}</a></td>
+                            <td><a href="{{ url(f'{contest_path}/pro/{ chal.pro_id }/') }}">{{ prefixes.get(chal.pro_id, "") }}{{ chal.pro_id }}</a></td>
                         {% end %}
 
                         <td><a href="{{ url(f'/acct/{ chal.acct_id }/') }}">{{ chal.acct_name }}</a></td>

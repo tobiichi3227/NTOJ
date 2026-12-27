@@ -126,14 +126,14 @@ class RateService:
         INNER JOIN "total_result"
         ON "challenge"."chal_id" = "total_result"."chal_id"
         {contest_user_filter_sql}
-        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2;
+        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND contest_session_id IS NULL;
         """
         AC_CHAL_SQL = f"""
         SELECT COUNT(*) FROM "challenge" INNER JOIN "account" ON "challenge"."acct_id" = "account"."acct_id"
         INNER JOIN "total_result"
         ON "challenge"."chal_id" = "total_result"."chal_id"
         {contest_user_filter_sql}
-        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND "total_result"."state" = {ChalConst.STATE_AC};
+        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND contest_session_id IS NULL AND "total_result"."state" = {ChalConst.STATE_AC};
         """
 
         # problem user ac rate
@@ -142,14 +142,14 @@ class RateService:
         INNER JOIN "total_result"
         ON "challenge"."chal_id" = "total_result"."chal_id"
         {contest_user_filter_sql}
-        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2) as user_cnt;
+        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND contest_session_id IS NULL) as user_cnt;
         """
         USER_AC_CHAL_SQL = f"""
         SELECT COUNT(*) FROM (SELECT DISTINCT "account"."acct_id" FROM "challenge" INNER JOIN "account" ON "challenge"."acct_id" = "account"."acct_id"
         INNER JOIN "total_result"
         ON "challenge"."chal_id" = "total_result"."chal_id"
         {contest_user_filter_sql}
-        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND "total_result"."state" = {ChalConst.STATE_AC}) as user_cnt;
+        WHERE "challenge"."pro_id" = $1 AND "challenge"."contest_id" = $2 AND contest_session_id IS NULL AND "total_result"."state" = {ChalConst.STATE_AC}) as user_cnt;
         """
 
         key = "pro_rate"
@@ -272,7 +272,9 @@ class RateService:
 
     async def map_rate_acct(
             self, acct: Account, contest_id: int = 0, starttime='1970-01-01 00:00:00.000',
-            endtime='2100-01-01 00:00:00.000'
+            endtime='2100-01-01 00:00:00.000',
+            *,
+            contest_session_id=None,
     ):
         starttime = parse_datetime(starttime) if isinstance(starttime, str) else as_utc(starttime)
         endtime = parse_datetime(endtime) if isinstance(endtime, str) else as_utc(endtime)
@@ -297,12 +299,14 @@ class RateService:
                         INNER JOIN "problem"
                         ON "challenge"."pro_id" = "problem"."pro_id" AND "problem"."status" IN ({",".join(map(str, allow_statuses))})
                         WHERE "challenge"."contest_id" = $2 AND "challenge"."timestamp" >= $3 AND "challenge"."timestamp" <= $4
+                          AND "challenge"."contest_session_id" IS NOT DISTINCT FROM $5::bigint
                         GROUP BY "challenge"."pro_id";
                     ''',
                     acct.acct_id,
                     contest_id,
                     starttime,
                     endtime,
+                    contest_session_id,
                 )
         except Exception as e:
             logger.error(f"Error fetching rate map for account {acct.acct_id} in contest {contest_id} between {starttime} and {endtime}: {e}", exc_info=True)
@@ -336,6 +340,7 @@ class RateService:
                         INNER JOIN "problem"
                         ON "challenge"."pro_id" = "problem"."pro_id"
                         WHERE "challenge"."timestamp" >= $1 AND "challenge"."timestamp" <= $2 AND "challenge"."contest_id" = $3
+                          AND "challenge"."contest_session_id" IS NULL
                         GROUP BY "challenge"."acct_id", "challenge"."pro_id";
                     ''',
                     starttime,

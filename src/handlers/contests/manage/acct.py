@@ -111,9 +111,11 @@ class ContestManageAcctHandler(RequestHandler):
 
         self.contest.user_list.pop(acct_id)
 
-        _, _ = await ContestService.inst.update_contest(
+        errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if errors:
+            return self.error(errors[0])
 
         if list_type == "normal" or (
             list_type == "admin" and not self.contest.hide_admin
@@ -225,6 +227,8 @@ class ContestManageAcctHandler(RequestHandler):
         update_errors, _ = await ContestService.inst.update_contest(
             self.acct, self.contest, userlist_updated=True
         )
+        if update_errors and update_errors[0][0] == "Econf":
+            return self.error(update_errors[0])
 
         # Combine errors from validation and update
         if update_errors:

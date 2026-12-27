@@ -18,7 +18,6 @@ class CodeHandler(RequestHandler):
         err, chal = await ChalService.inst.get_chal(chal_id)
         if err:
             return self.error(err)
-
         err, problem_type, files = await CodeService.inst.get_code(chal, self.acct, self.request.remote_ip)
         if err:
             return self.error(err)

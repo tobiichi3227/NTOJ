@@ -15,27 +15,30 @@ class ContestPhase(enum.IntEnum):
 
 
 class ContestSessionType(enum.IntEnum):
-    """A session category; VIRTUAL can be added without changing consumers."""
+    """Separate official contest clocks from Virtual attempts."""
 
     OFFICIAL = 0
+    VIRTUAL = 1
 
 
 @dataclass(frozen=True, slots=True)
 class ContestScoreboardContext:
-    """Select which session family owns scoreboard time windows and caches."""
+    """Select a scoring window independently of the page showing the result."""
 
     session_type: ContestSessionType
-    use_stored_sessions: bool
+    acct_id: int | None = None
     visible_elapsed: datetime.timedelta | None = None
 
     @classmethod
     def official(
         cls,
         visible_elapsed: datetime.timedelta | None = None,
+        *,
+        acct_id: int | None = None,
     ) -> "ContestScoreboardContext":
         return cls(
             session_type=ContestSessionType.OFFICIAL,
-            use_stored_sessions=False,
+            acct_id=acct_id,
             visible_elapsed=visible_elapsed,
         )
 
@@ -47,6 +50,12 @@ class ContestScoreboardContext:
         if self.session_type is ContestSessionType.OFFICIAL:
             return f"contest_{contest_id}_scores"
         return f"contest_{contest_id}_{int(self.session_type)}_scores"
+
+    @classmethod
+    def virtual(
+        cls, visible_elapsed: datetime.timedelta, acct_id: int | None = None,
+    ) -> "ContestScoreboardContext":
+        return cls(ContestSessionType.VIRTUAL, acct_id, visible_elapsed)
 
 
 @dataclass(frozen=True, slots=True)

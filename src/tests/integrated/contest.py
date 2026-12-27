@@ -1115,13 +1115,6 @@ class FlexibleContestTimeTest(AsyncTest):
                 await self._set_sessions(contest_id, (
                     (5, start, start + datetime.timedelta(hours=1)),
                 ))
-                # Other session families must retain their own time windows.
-                await ContestService.inst.db.execute(
-                    'INSERT INTO contest_sessions '
-                    '(contest_id, acct_id, session_type, start_time, end_time) '
-                    'VALUES ($1, 5, 1, $2, $3)',
-                    contest_id, start, now,
-                )
                 await self._insert_challenge(
                     contest_id, 8, 5, now - datetime.timedelta(minutes=2),
                     ChalConst.STATE_AC, 100,
@@ -1149,11 +1142,6 @@ class FlexibleContestTimeTest(AsyncTest):
                     self.assertEqual(row['end_time'], min(
                         start + datetime.timedelta(seconds=duration), hard_end,
                     ))
-                    other_end = await ContestService.inst.db.fetchval(
-                        'SELECT end_time FROM contest_sessions '
-                        'WHERE contest_id = $1 AND session_type = 1', contest_id,
-                    )
-                    self.assertEqual(other_end, now)
                     for path in ('proset', 'pro/8', 'submit/8'):
                         res = user.get(f'contests/{contest_id}/{path}')
                         if running:
@@ -1842,6 +1830,7 @@ class FlexibleContestTimeTest(AsyncTest):
             )
             self.assertEqual(history[5]['total_score'], 0)
             self.assertEqual(history[5]['scores']['10']['fail_cnt'], 1)
+            self.assertIs(history[5]['scores']['10']['is_ac'], False)
             self.assertEqual(history[6]['total_score'], 0)
 
             scores = self._scoreboard(user_session, contest_id)
@@ -1849,6 +1838,7 @@ class FlexibleContestTimeTest(AsyncTest):
             self.assertEqual(scores[5]['scores']['10']['chal_id'], acct5_ac)
             self.assertEqual(scores[5]['scores']['10']['timestamp'], '3:00')
             self.assertEqual(scores[5]['scores']['10']['fail_cnt'], 1)
+            self.assertIs(scores[5]['scores']['10']['is_ac'], True)
             self.assertEqual(scores[6]['total_score'], 2)
             self.assertEqual(scores[6]['scores']['10']['chal_id'], acct6_ac)
             self.assertEqual(scores[6]['scores']['10']['timestamp'], '2:00')

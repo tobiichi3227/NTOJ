@@ -3,6 +3,7 @@ import json
 
 from services.contests import ContestService
 from services.contest_access import ContestPermission
+from services.user import UserService
 
 from handlers.base import RequestHandler, UnifiedWebSocketHandler, reqenv, ActionDispatcher
 from handlers.contests.base import contest_require_permission
@@ -12,6 +13,7 @@ SUBJECT_MAX = 50
 CONTENT_MIN = 1
 CONTENT_MAX = 256
 ASK_CD_TIME = 60 * 3
+ANNOUNCEMENT_EVENTS = {"add-announce", "edit-announce", "popup-announce"}
 
 
 class ContestQACallback:
@@ -22,13 +24,23 @@ class ContestQACallback:
     """
 
     def __init__(self):
-        # Store connection-specific state: {conn: {'contest_id': int, 'acct_id': int}}
         self.conn_state = {}
 
     async def register(self, conn):
         """Called when a connection subscribes to contestnewqasub"""
         # Initialize connection state
-        self.conn_state[conn] = {'contest_id': None, 'acct_id': None}
+        self.conn_state[conn] = None
+
+    @staticmethod
+    async def _can_receive_announcements(contest_id, acct_id, session_id):
+        if not acct_id:
+            return False
+        service = ContestService.inst
+        _, contest = await service.get_contest(contest_id)
+        return (
+            contest is not None and contest.can_view_virtual(acct_id)
+            and await service.get_virtual_session(contest_id, acct_id, session_id) is not None
+        )
 
     async def message(self, conn, data):
         """Called when a message is received on contestnewqasub channel
@@ -43,14 +55,22 @@ class ContestQACallback:
         """
         try:
             state = self.conn_state.get(conn)
-            if not state or state['contest_id'] is None or state['acct_id'] is None:
+            if state is None:
                 return None
+            contest_id, acct_id, session_id = state
 
             # Parse message
             msg_data = json.loads(data)
 
             # Check contest_id matches
-            if msg_data.get('contest_id') != state['contest_id']:
+            if msg_data.get('contest_id') != contest_id:
+                return None
+
+            if session_id is not None:
+                if msg_data.get('type') in ANNOUNCEMENT_EVENTS and await self._can_receive_announcements(
+                    contest_id, acct_id, session_id
+                ):
+                    return data
                 return None
 
             # For non-reply messages, send to all subscribers of this contest
@@ -58,11 +78,11 @@ class ContestQACallback:
                 return data
 
             # For reply messages, only send to the person who asked
-            if msg_data.get('ask_acct_id') == state['acct_id']:
+            if msg_data.get('ask_acct_id') == acct_id:
                 return data
 
             return None  # Skip this connection
-        except Exception as e:
+        except (ValueError, TypeError, AttributeError):
             return None
 
     async def unregister(self, conn):
@@ -72,21 +92,26 @@ class ContestQACallback:
     async def handle_custom_message(self, conn, msg_type, msg_data):
         """Handle custom initialization message
 
-        Expects JSON: {"contest_id": int}
+        Expects JSON with a contest_id and optional virtual_session_id.
         """
         if msg_type == 'contestnewqasub_init':
+            if conn not in self.conn_state:
+                return True
+            self.conn_state[conn] = None
             try:
                 init_data = json.loads(msg_data)
                 contest_id = int(init_data.get('contest_id'))
-
-                state = self.conn_state.get(conn)
-                if not state:
-                    return True
-                state['contest_id'] = contest_id
-                state['acct_id'] = conn.acct_id
-                return True  # Handled
-            except Exception as e:
-                return True  # Handled (but failed)
+                session_id = init_data.get('virtual_session_id')
+                acct_id = conn.acct_id
+                if session_id is not None:
+                    session_id = int(session_id)
+                    _, acct_id, _ = await UserService.inst.info_sign(conn)
+                    # Access is checked for each delivery, including after it is restored.
+                if conn in self.conn_state:
+                    self.conn_state[conn] = (contest_id, acct_id, session_id)
+            except (ValueError, TypeError, AttributeError):
+                pass
+            return True
 
         return False  # Not handled by this callback
 
@@ -101,6 +126,14 @@ contest_qa_dispatcher = ActionDispatcher()
 class ContestQAHandler(RequestHandler):
     @reqenv
     async def get(self):
+        if self.contest_access.has(ContestPermission.VIEW_ANNOUNCEMENTS):
+            err, announces = await ContestService.inst.get_all_announce(self.contest.contest_id)
+            if err:
+                return self.error(err)
+            return await self.render(
+                "contests/qa", f"{self.contest.name} - Announcements", announces=announces,
+            )
+
         if not self.contest_access.has(ContestPermission.VIEW_QA):
             return self.error(("Eacces", "Permission denied"))
 

@@ -41,6 +41,37 @@ class ContestInfoHandler(RequestHandler):
         )
 
 
+class ContestVirtualHandler(RequestHandler):
+    @reqenv
+    async def get(self):
+        if not self.contest.can_view_virtual(self.acct.acct_id):
+            return self.error(("Eacces", "Permission denied"))
+
+        if self.virtual_session:
+            sessions = [self.virtual_session]
+        else:
+            sessions = await ContestService.inst.list_virtual_sessions(self.contest.contest_id, self.acct.acct_id)
+        used_sessions = await ContestService.inst.get_used_virtual_sessions(sessions)
+        await self.render(
+            "contests/virtual", f"{self.contest.name} - Virtual",
+            contest=self.contest, sessions=sessions, used_sessions=used_sessions,
+            can_start=self.contest.can_start_virtual(self.acct.acct_id) and not any(s.is_running() for s in sessions),
+        )
+
+    @reqenv
+    async def post(self):
+        action = self.get_argument("reqtype")
+        if action == "start" and not self.virtual_session:
+            err, session_id = await ContestService.inst.start_virtual_session(self.contest.contest_id, self.acct)
+            return self.error(err or ("S", session_id))
+        if action == "cancel" and self.virtual_session:
+            err, _ = await ContestService.inst.cancel_virtual_session(
+                self.contest.contest_id, self.acct.acct_id, self.virtual_session.session_id,
+            )
+            return self.error(err or ("S", ""))
+        return self.error(("Eparam", "Invalid Virtual action"))
+
+
 class ContestListHandler(RequestHandler):
     @reqenv
     async def get(self):

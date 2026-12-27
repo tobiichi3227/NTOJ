@@ -91,7 +91,7 @@ font-weight: bolder;
                             </td>
                         {% else %}
                             <td class="name">
-                                <a href="{{ url(f'/contests/{ contest.contest_id }/pro/{ pro.pro_id }/') }}">{{ pro_name }}</a>
+                                <a href="{{ url(f'{contest_path}/pro/{pro.pro_id}/') }}">{{ pro_name }}</a>
                             </td>
                         {% end %}
     

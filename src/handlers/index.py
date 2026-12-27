@@ -34,7 +34,7 @@ class IndexHandler(RequestHandler):
 
             if contest_id != 0:
                 contest = self.contest
-                if self.contest_access.is_admin:
+                if not self.virtual_session and self.contest_access.is_admin:
                     (
                         _,
                         contest_ask_cnt,
@@ -43,7 +43,7 @@ class IndexHandler(RequestHandler):
                     )
                     contest_manage = True
 
-                elif self.contest_access.is_member:
+                elif not self.virtual_session and self.contest_access.is_member:
                     (
                         _,
                         contest_notification_cnt,

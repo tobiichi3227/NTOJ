@@ -73,6 +73,10 @@
                 </div>
             </div>
 
+            {% if contest.can_start_virtual(user.acct_id) %}
+            <a class="btn btn-outline-primary mb-2" href="{{ url(f'{contest_path}/virtual/') }}">Virtual Participation</a>
+            {% end %}
+
             <div class="card mb-1">
                 <div class="card-header">Contest Style</div>
                 <div class="card-body">
